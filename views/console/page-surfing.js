@@ -1,19 +1,24 @@
 /**
  * OnlyYou Plugin Pages — 冲浪页 (`views/console/page-surfing.js`)
  *
- * 数据源（v2.8.3）：
+ * 数据源（v2.14）：
  *   GET  `surfing/list_and_trigger?soul_id=`    → { videos: [...], known_umos: [...],
  *                                                   surfing_enabled: bool,
  *                                                   surfing_sources: ["bilibili","douyin"],
+ *                                                   share_settings: {send_raw_video, share_attach_cover},
  *                                                   soul_id }
  *   POST `surfing/list_and_trigger` { action }   → surf / share / delete / toggle_surfing /
  *                                                   set_surfing_sources
  *          toggle_surfing body {soul_id, enabled} → {soul_id, surfing_enabled, soul}
  *          set_surfing_sources body {soul_id, sources} → {soul_id, surfing_sources, soul}
+ *          share body {soul_id, video_id, target_umo, share_mode}
+ *            share_mode: auto（跟随后台设置）/ cover（封面图文）+ video（尝试直发）/
+ *                        text（仅纯文本） → {sent, target_umo, share_text, share_mode, media_mode}
  *
  * 页面结构：顶部「赛博冲浪总开关」+「后台视频源（B站 / 抖音）」（均按角色独立保存，乐观更新 +
  * 失败回滚）→ 工具栏（平台筛选 / 忽略状态门禁 / 统计 / 手动冲浪）→ 视频卡片墙（封面、标题、
- * UP 主、评分徽章、吐槽、平台标签）；卡片悬浮菜单：分享（可选目标 UMO）/ 删除。
+ * UP 主、评分徽章、吐槽、平台标签、高能弹幕摘要）；卡片悬浮菜单：分享（可选目标 UMO +
+ * 发送方式）/ 删除。分享弹窗展示完整看片详情：画面笔记、高能弹幕、网友热评。
  * 关闭总开关时顶部显示「已关闭：SURF 时段将自动降级为空闲闲逛，不再主动刷视频」，手动冲浪按钮保留，
  * 后端拒绝时以 toast 展示错误。后台视频源仅影响 SURF 心跳，手动冲浪的「平台筛选」不受其限制。
  *
@@ -82,6 +87,20 @@
   function platformLabel(platform) {
     var key = String(platform || "").toLowerCase();
     return PLATFORM_LABEL[key] || key || "视频";
+  }
+
+  /** v2.14：秒数 -> "12:34" / "1:02:03"（分享弹窗展示视频时长）。 */
+  function fmtDuration(seconds) {
+    var total = Math.max(0, Math.floor(num(seconds, 0)));
+    if (!total) return "";
+    var minutes = Math.floor(total / 60);
+    var sec = total % 60;
+    if (minutes >= 60) {
+      var hours = Math.floor(minutes / 60);
+      minutes = minutes % 60;
+      return hours + ":" + pad2(minutes) + ":" + pad2(sec);
+    }
+    return minutes + ":" + pad2(sec);
   }
 
   function soulId() {
@@ -417,6 +436,7 @@
           esc(video.commentary) +
           "</div>"
         : "") +
+      danmakuChipsHtml(video) +
       (tagHtml ? '<div class="video-tags">' + tagHtml + "</div>" : "") +
       videoNotesHtml(video) +
       '<div class="row-between mt-4"><span class="text-xs muted">' +
@@ -451,6 +471,70 @@
       "</div>"
     );
   }
+
+  /** v2.14：卡片上只展示 3 条高能弹幕摘要，完整列表在分享 / 详情弹窗里看。 */
+  function danmakuChipsHtml(video) {
+    var list = Array.isArray(video.danmaku_sample) ? video.danmaku_sample : [];
+    var shown = list.slice(0, 3);
+    if (!shown.length) return "";
+    return (
+      '<div class="row wrap mt-4" style="gap:4px" data-role="surf-danmaku">' +
+      '<span class="text-xs muted">弹幕</span>' +
+      shown
+        .map(function (item) {
+          return (
+            '<span class="tag tag-muted" data-tip="高能弹幕抽样">' +
+            esc(item) +
+            "</span>"
+          );
+        })
+        .join("") +
+      (list.length > shown.length
+        ? '<span class="tag tag-muted">+' + (list.length - shown.length) + "</span>"
+        : "") +
+      "</div>"
+    );
+  }
+
+  /** v2.14：分享弹窗里的完整看片详情（弹幕 + 热评）。 */
+  function shareDetailHtml(video) {
+    var danmaku = Array.isArray(video.danmaku_sample) ? video.danmaku_sample : [];
+    var comments = Array.isArray(video.hot_comments) ? video.hot_comments : [];
+    var danmakuHtml = "";
+    if (danmaku.length) {
+      danmakuHtml =
+        '<div class="mt-8"><div class="text-xs" style="font-weight:600">高能弹幕</div>' +
+        '<div class="row wrap" style="gap:4px;margin-top:4px">' +
+        danmaku
+          .slice(0, 10)
+          .map(function (item) {
+            return '<span class="tag tag-muted">' + esc(item) + "</span>";
+          })
+          .join("") +
+        "</div></div>";
+    }
+    var commentsHtml = "";
+    if (comments.length) {
+      commentsHtml =
+        '<div class="mt-8"><div class="text-xs" style="font-weight:600">网友热评</div>' +
+        '<ul class="text-xs text-2" style="margin:4px 0 0 16px;padding:0">' +
+        comments
+          .slice(0, 5)
+          .map(function (item) {
+            return "<li>" + esc(item) + "</li>";
+          })
+          .join("") +
+        "</ul></div>";
+    }
+    return danmakuHtml + commentsHtml;
+  }
+
+  var SHARE_MODES = [
+    { value: "auto", label: "跟随后台设置" },
+    { value: "cover", label: "封面图文 + 链接" },
+    { value: "video", label: "尝试直发视频（≤180s）" },
+    { value: "text", label: "仅纯文本" }
+  ];
 
   function gridHtml() {
     var videos = filteredVideos();
@@ -681,11 +765,27 @@
       esc(video.author || "未知 UP 主") +
       " · 评分 " +
       esc(num(video.score, 0)) +
+      (num(video.duration_sec, 0) > 0 ? " · " + fmtDuration(video.duration_sec) : "") +
       "</div>" +
       (video.commentary
         ? '<div class="text-xs text-2 mt-8">' + esc(video.commentary) + "</div>"
         : "") +
+      (String(video.visual_notes || "").trim()
+        ? '<div class="text-xs text-2 mt-8"><span style="font-weight:600">画面笔记：</span>' +
+          esc(video.visual_notes) +
+          "</div>"
+        : "") +
+      shareDetailHtml(video) +
       "</div></div>" +
+      '<div class="field mt-12"><span class="field-label">发送方式</span>' +
+      '<select class="select" data-role="share-mode">' +
+      SHARE_MODES.map(function (item) {
+        return (
+          '<option value="' + esc(item.value) + '">' + esc(item.label) + "</option>"
+        );
+      }).join("") +
+      "</select>" +
+      '<div class="field-help">「跟随后台设置」按「设置 → 冲浪抓取」里的直发视频 / 封面图开关执行；直发失败会自动回退封面图或纯文本。</div></div>' +
       '<div class="field mt-12"><span class="field-label">分享目标会话</span>' +
       '<select class="select" data-role="target-umo">' +
       options +
@@ -702,11 +802,14 @@
           icon: "link",
           onClick: async function (modalApp, bodyEl) {
             var selectEl = bodyEl.querySelector('[data-role="target-umo"]');
+            var modeEl = bodyEl.querySelector('[data-role="share-mode"]');
             var targetUmo = selectEl ? String(selectEl.value || "").trim() : "";
+            var shareMode = modeEl ? String(modeEl.value || "auto").trim() : "auto";
             var payload = {
               action: "share",
               soul_id: soulId(),
-              video_id: String(video.video_id || video.id || "")
+              video_id: String(video.video_id || video.id || ""),
+              share_mode: shareMode
             };
             if (targetUmo) payload.target_umo = targetUmo;
             var data = await modalApp.apiPost("surfing/list_and_trigger", payload);
@@ -714,7 +817,11 @@
             if (data && data.sent === false) {
               modalApp.toast("分享未送达（目标会话不在线），已记录到默认会话窗口");
             } else {
-              modalApp.toast("已分享到 " + sentTo);
+              var modeLabel = "";
+              if (shareMode === "video") modeLabel = "（直发视频）";
+              else if (shareMode === "cover") modeLabel = "（封面图文）";
+              else if (shareMode === "text") modeLabel = "（纯文本）";
+              modalApp.toast("已分享到 " + sentTo + modeLabel);
             }
             return true;
           }

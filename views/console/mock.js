@@ -706,7 +706,11 @@
       fields: [
         ["bili_cookie", "B站 Cookie", "secret", ""],
         ["douyin_api_base", "抖音解析接口", "text", "https://api.douyin.wtf"],
+        ["parse_user_shared_links", "解析聊天视频链接", "bool", true],
         ["send_raw_video", "直发无水印视频", "bool", true],
+        ["share_attach_cover", "分享附带封面图", "bool", true],
+        ["surf_share_allow_groups", "允许向群聊分享", "bool", false],
+        ["surf_memory_min_score", "记入记忆最低评分", "int", 65, false, 0, 100, "分"],
         ["surf_share_min_score", "分享评分门槛", "int", 80, false, 0, 100, "分"],
         ["surf_share_cooldown_minutes", "分享冷却", "int", 90, false, 5, 1440, "分钟"],
         ["surf_bili_candidates", "B站抓取条数", "int", 4, true, 1, 15, "条"],
@@ -1020,9 +1024,9 @@
         { id: 111, soul_id: "soul_xiaoman", user_id: "", user_tier: 0, memory_tier: 1, content: "今天在图书馆背单词时看到一个超好笑的告示牌。", keywords: "校园,图书馆,趣事", importance: 3, vitality: 30, access_count: 0, created_at: nowSeconds() - 3600 * 9, last_accessed_at: nowSeconds() - 3600 * 9 }
       ],
       videos: [
-        { id: 1, soul_id: "default_soul", video_id: "BV1xx411c7AB", platform: "bilibili", title: "当猫猫第一次见到雪：这是什么，舔一口", author: "猫猫观察日记", cover_url: "", share_url: "https://www.bilibili.com/video/BV1xx411c7AB", tags: ["猫猫", "搞笑", "冬日"], hot_comments: ["猫：这雪怎么没味道", "笑死，我家猫也这样"], visual_notes: "白茫茫雪地里，一只橘猫蹲在门口反复伸爪试探；镜头给到猫脸特写时表情非常认真。", score: 93, commentary: "救命这猫也太憨了 hhh，一本正经尝雪的样子好像我第一次喝冰美式。", worth_sharing: true, watched_at: nowSeconds() - 1800 },
-        { id: 2, soul_id: "default_soul", video_id: "BV1yy411c7CD", platform: "bilibili", title: "打工人下班后的 10 分钟晚餐：一人食番茄牛腩面", author: "深夜食堂研究所", cover_url: "", share_url: "https://www.bilibili.com/video/BV1yy411c7CD", tags: ["美食", "一人食", "解压"], hot_comments: ["看饿了", "这锅看着好香"], visual_notes: "暖黄色灯光下的厨房，番茄在锅里咕嘟冒泡，最后撒葱花。", score: 86, commentary: "看完立刻去煮了泡面，差距怎么这么大啊……不过汤底看起来真的绝。", worth_sharing: true, watched_at: nowSeconds() - 4200 },
-        { id: 3, soul_id: "default_soul", video_id: "dy7418529630000", platform: "douyin", title: "用雪堆了一只巨大狐狸（失败版）", author: "手工区泥石流", cover_url: "", share_url: "https://www.douyin.com/video/7418529630000", tags: ["手工", "搞笑", "翻车"], hot_comments: ["这狐狸看着有点抽象", "但是很努力了"], visual_notes: "雪堆到一半塌了，作者本人蹲在旁边笑到站不起来。", score: 78, commentary: "这个翻车现场的狐狸…怎么有点像我们打工人上班时的精神状态。", worth_sharing: false, watched_at: nowSeconds() - 86400 },
+        { id: 1, soul_id: "default_soul", video_id: "BV1xx411c7AB", platform: "bilibili", title: "当猫猫第一次见到雪：这是什么，舔一口", author: "猫猫观察日记", cover_url: "", share_url: "https://www.bilibili.com/video/BV1xx411c7AB", tags: ["猫猫", "搞笑", "冬日"], hot_comments: ["猫：这雪怎么没味道", "笑死，我家猫也这样"], visual_notes: "白茫茫雪地里，一只橘猫蹲在门口反复伸爪试探；镜头给到猫脸特写时表情非常认真。", score: 93, commentary: "救命这猫也太憨了 hhh，一本正经尝雪的样子好像我第一次喝冰美式。", worth_sharing: true, watched_at: nowSeconds() - 1800, danmaku_sample: ["哈哈哈哈尝雪", "猫：没味道", "这表情管理", "橘猫本橘"], snapshots: [], duration_sec: 46, play_count: 1280000, like_count: 93000, matched_preference: "萌宠日常" },
+        { id: 2, soul_id: "default_soul", video_id: "BV1yy411c7CD", platform: "bilibili", title: "打工人下班后的 10 分钟晚餐：一人食番茄牛腩面", author: "深夜食堂研究所", cover_url: "", share_url: "https://www.bilibili.com/video/BV1yy411c7CD", tags: ["美食", "一人食", "解压"], hot_comments: ["看饿了", "这锅看着好香"], visual_notes: "暖黄色灯光下的厨房，番茄在锅里咕嘟冒泡，最后撒葱花。", score: 86, commentary: "看完立刻去煮了泡面，差距怎么这么大啊……不过汤底看起来真的绝。", worth_sharing: true, watched_at: nowSeconds() - 4200, danmaku_sample: ["深夜放毒", "看饿了", "这汤绝了"], snapshots: [], duration_sec: 312, play_count: 560000, like_count: 41000, matched_preference: "深夜美食" },
+        { id: 3, soul_id: "default_soul", video_id: "dy7418529630000", platform: "douyin", title: "用雪堆了一只巨大狐狸（失败版）", author: "手工区泥石流", cover_url: "", share_url: "https://www.douyin.com/video/7418529630000", tags: ["手工", "搞笑", "翻车"], hot_comments: ["这狐狸看着有点抽象", "但是很努力了"], visual_notes: "雪堆到一半塌了，作者本人蹲在旁边笑到站不起来。", score: 78, commentary: "这个翻车现场的狐狸…怎么有点像我们打工人上班时的精神状态。", worth_sharing: false, watched_at: nowSeconds() - 86400, danmaku_sample: ["抽象", "塌了哈哈哈哈"], snapshots: [], duration_sec: 25, play_count: 320000, like_count: 18000, matched_preference: "搞笑整活" },
         { id: 4, soul_id: "default_soul", video_id: "BV1zz411c7EF", platform: "bilibili", title: "独立游戏像素风新作 30 分钟实况：太治愈了", author: "像素游戏挖掘机", cover_url: "", share_url: "https://www.bilibili.com/video/BV1zz411c7EF", tags: ["游戏", "像素风", "治愈"], hot_comments: ["已加入愿望单", "BGM 好好听"], visual_notes: "像素小人撑着伞走过雨夜小镇，路灯一盏盏亮起。", score: 91, commentary: "画风好戳我！这种慢慢走路的游戏就该配一杯热牛奶在深夜玩。", worth_sharing: true, watched_at: nowSeconds() - 86400 * 2 },
         /* v2.8：第二个角色（小满）的冲浪记录，切换角色后冲浪页仍非空 */
         { id: 5, soul_id: "soul_xiaoman", video_id: "BV1xx411c7XY", platform: "bilibili", title: "大学生早起晨跑 vlog：六点半的操场有多安静", author: "晨光记录员", cover_url: "", share_url: "https://www.bilibili.com/video/BV1xx411c7XY", tags: ["校园", "晨跑", "治愈"], hot_comments: ["被治愈到了", "我也要早起"], visual_notes: "清晨蓝色调的操场，薄雾里有人慢跑，跑道上只有零星的脚步声。", score: 89, commentary: "哇，这个光线好舒服！明天早上我也想去操场转一圈，顺便背单词。", worth_sharing: true, watched_at: nowSeconds() - 5400 },
@@ -3320,7 +3324,13 @@
           ? soul.settings.surfing_sources.filter(function (platform) {
               return platform === "bilibili" || platform === "douyin";
             })
-          : ["bilibili", "douyin"]
+          : ["bilibili", "douyin"],
+      /* v2.14：分享形态开关（与后端 surfing_config 同名） */
+      share_settings: {
+        send_raw_video: true,
+        share_attach_cover: true,
+        surf_share_allow_groups: true
+      }
     };
   }
 
@@ -3366,9 +3376,14 @@
     }
     if (action === "share") {
       var targetUmo = String(body.target_umo || "") || db.defaultUmoTarget;
+      var shareMode = String(body.share_mode || "auto");
+      var mediaMode =
+        shareMode === "video" ? "video" : shareMode === "text" ? "text" : "image";
       return {
         sent: true,
         target_umo: targetUmo,
+        share_mode: shareMode,
+        media_mode: mediaMode,
         share_text: "分享一条刚刷到的视频～\n《" + (db.videos[0] ? db.videos[0].title : "视频") + "》"
       };
     }

@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import os
 import random
+import re
 import time
 from datetime import datetime
 from typing import Any, Optional
@@ -171,9 +172,11 @@ from .prompts.templates import (
     PERSONA_RANDOM_TOPIC_PROMPT,
     PERSONA_TOPIC_FACETS,
     PROACTIVE_CHAT_PROMPT,
+    SHARED_VIDEO_CONTEXT_PROMPT,
     UNREAD_PRIVATE_CATCHUP_PROMPT,
 )
 from .storage.db import DatabaseManager
+from .surfing.link_resolver import extract_video_targets
 from .surfing.pipeline import CyberSurfingPipeline
 
 try:
@@ -256,6 +259,244 @@ def _plugin_runtime_bool(plugin: Any, key: str, default: bool = True) -> bool:
     if isinstance(value, str):
         return value.strip().lower() not in ("0", "false", "off", "no", "")
     return bool(value)
+
+
+def _callable_accepts_media(fn: Any) -> bool:
+    """Whether a duck-typed ``send_proactive_message`` accepts media parameters."""
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):  # pragma: no cover - exotic callables
+        return False
+    if any(
+        item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values()
+    ):
+        return True
+    return "image_url" in parameters and "video_url" in parameters
+
+
+_CJK_TEXT_RE = re.compile(r"[\u4e00-\u9fff]")
+#: 模型在注入看片上下文后偶尔会先输出一段英文「思考 / 计划」再给正文。
+_MODEL_PLAN_MARKERS = (
+    "reply",
+    "respond",
+    "answer",
+    "react",
+    "no tool",
+    "no need",
+    "user sent",
+    "the user",
+    "i should",
+    "i need",
+    "in character",
+    "about the video",
+    "tool call",
+    "tool needed",
+)
+
+
+#: 回复常见的开场语气词：计划文本通常出现在它们之前。
+_REPLY_OPENERS = (
+    "笑死",
+    "哈哈哈哈",
+    "哈哈哈",
+    "哈哈",
+    "救命",
+    "我服了",
+    "好家伙",
+    "家人们",
+    "有一说一",
+    "讲真",
+    "说实话",
+    "不是，",
+    "诶",
+    "哎",
+    "绝了",
+    "离谱",
+    "草，",
+)
+#: 计划段落的弱标记（命中 ≥2 个才算计划）。
+_PLAN_HINTS = (
+    "用户",
+    "对方",
+    "回答",
+    "回复",
+    "工具",
+    "人设",
+    "语气",
+    "要点",
+    "内容：",
+    "笑点：",
+    "风格",
+    "口语",
+    "短句",
+    "嘴碎",
+    "video",
+    "memory",
+    "answer",
+    "reply",
+    "respond",
+    "react",
+    "persona",
+    "explain",
+    "keep",
+)
+#: 计划段落的强标记（命中 1 个即可）。
+_PLAN_STRONG_HINTS = (
+    "工具",
+    "人设",
+    "回答",
+    "回复",
+    "要点",
+    "回答我",
+    "no tool",
+    "persona",
+    "respond",
+    "explain",
+    "answer in",
+    "keep it",
+)
+
+
+def _strip_plan_before_reply_opener(text: str) -> str:
+    """Cut a planning paragraph that sits before a strong conversational opener."""
+    raw = str(text or "")
+    if not raw:
+        return raw
+    head = raw[:1000]
+    for opener in _REPLY_OPENERS:
+        index = head.find(opener)
+        if index < 12:
+            continue
+        prefix = head[:index]
+        lowered = prefix.lower()
+        hits = sum(1 for hint in _PLAN_HINTS if hint in lowered)
+        strong = any(hint in lowered for hint in _PLAN_STRONG_HINTS)
+        if hits < 2 and not strong:
+            continue
+        rest = raw[index:].strip()
+        if len(rest) >= 4:
+            return rest
+    return raw
+
+
+def _strip_leading_model_plan(text: str) -> str:
+    """Iteratively drop model planning preambles (English / Chinese / style lines)."""
+    current = str(text or "")
+    for _ in range(3):
+        cleaned = _strip_leading_model_plan_once(current)
+        if cleaned == current:
+            break
+        current = cleaned
+    return current
+
+
+def _strip_leading_model_plan_once(text: str) -> str:
+    """Drop a leading English planning paragraph emitted before the actual reply.
+
+    Real-machine finding: after the shared-video memory block is injected, some
+    main models prepend an English plan (e.g. ``Just react to the video. No tool
+    needed.``).  Only a strongly-marked English prefix followed by Chinese content
+    is removed; normal Chinese / English replies are returned untouched.
+    """
+    raw = str(text or "")
+    if not raw:
+        return raw
+    head = raw[:1000]
+    for match in re.finditer(r"[.!?:](?=\s|[\u4e00-\u9fff])|\n+", head):
+        boundary = match.end()
+        prefix = head[:boundary]
+        if len(prefix) > 700:
+            break
+        lowered = prefix.lower()
+        if not any(marker in lowered for marker in _MODEL_PLAN_MARKERS):
+            continue
+        ascii_chars = sum(1 for char in prefix if ord(char) < 128)
+        if ascii_chars / max(1, len(prefix)) < 0.65:
+            continue
+        rest = raw[boundary:].lstrip()
+        if rest and _CJK_TEXT_RE.match(rest):
+            return rest
+    cleaned = _strip_chinese_model_plan(raw)
+    if cleaned != raw:
+        return cleaned
+    return _strip_plan_before_reply_opener(raw)
+
+
+_CN_PLAN_MARKERS = (
+    "用户问",
+    "用户说",
+    "对方问",
+    "对方说",
+    "回答",
+    "回复",
+    "工具",
+    "人设",
+    "不需要",
+    "保持人设",
+    "自然吐槽",
+    "直接输出",
+    "思考",
+    "分析",
+    "按要求",
+    "口语化",
+)
+
+
+_STYLE_PLAN_RE = re.compile(
+    r"^(?:用|以|要|保持|直接|别|不要).{0,16}(?:语气|风格|口吻|人设|身份|短句|口语|真诚|嘴碎)"
+    r"|^(?:要点|内容|笑点|计划|分析|思考|大纲)\s*[：:]"
+    r"|^(?:短一点|短句|嘴碎|真诚|口语化)"
+)
+
+
+def _strip_chinese_model_plan(text: str) -> str:
+    """Strip a leading Chinese planning paragraph (e.g. 「用户问我…保持人设。」)."""
+    raw = str(text or "")
+    if not raw:
+        return raw
+    head = raw[:400]
+    cut = 0
+    checked = 0
+    for match in re.finditer(r"[。！？!?]\s*|\n+", head):
+        sentence = raw[cut:match.end()].strip()
+        if not sentence:
+            cut = match.end()
+            continue
+        body = sentence.rstrip("。！？!? \n")
+        hits = sum(1 for marker in _CN_PLAN_MARKERS if marker in body)
+        is_plan = (
+            hits >= 2
+            or (("用户" in body or "对方" in body) and hits >= 1)
+            or (len(body) <= 20 and hits >= 1)
+            or bool(_STYLE_PLAN_RE.match(body))
+        )
+        if not is_plan:
+            break
+        cut = match.end()
+        checked += 1
+        if checked >= 4:
+            break
+    if cut <= 0:
+        return raw
+    rest = raw[cut:].lstrip()
+    if len(rest) >= 4 and _CJK_TEXT_RE.search(rest):
+        return rest
+    return raw
+
+
+def _format_duration_text(seconds: Any) -> str:
+    """``125`` -> ``"2:05"`` (``"未知"`` when the duration is unknown)."""
+    try:
+        total = max(0, int(seconds or 0))
+    except (TypeError, ValueError):
+        total = 0
+    if total <= 0:
+        return "未知"
+    minutes, sec = divmod(total, 60)
+    if minutes >= 60:
+        hours, minutes = divmod(minutes, 60)
+        return f"{hours}:{minutes:02d}:{sec:02d}"
+    return f"{minutes}:{sec:02d}"
 
 
 # ==========================================================================
@@ -1208,6 +1449,118 @@ class OnlyYouPlugin(Star):
             if await self._user_proactive_enabled(soul, str(uid)):
                 return candidate
         return ""
+
+    def _surf_share_cfg(self) -> dict[str, Any]:
+        """Current ``surfing_config`` group (never raises)."""
+        try:
+            return dict(self.config.get("surfing_config") or {})
+        except Exception:  # noqa: BLE001 - duck-typed config in tests
+            return {}
+
+    @staticmethod
+    def _cfg_bool_value(value: Any, default: bool) -> bool:
+        if isinstance(value, bool):
+            return value
+        if value is None:
+            return default
+        if isinstance(value, (int, float)):
+            return bool(value)
+        text = str(value).strip().lower()
+        if text in ("1", "true", "yes", "on", "开启"):
+            return True
+        if text in ("0", "false", "no", "off", "关闭", ""):
+            return False
+        return default
+
+    @staticmethod
+    def _topic_terms(text: str) -> list[str]:
+        """Small token set used to match a video against a group's recent chatter."""
+        raw = str(text or "")
+        terms: list[str] = []
+        for token in re.split(r"[\s,，。！？!?、/|:：;；\-—~～()（）\[\]【】\"'“”‘’]+", raw):
+            token = token.strip()
+            if len(token) >= 2 and token not in terms:
+                terms.append(token)
+        return terms[:20]
+
+    async def _pick_surf_share_target(self, soul: Any, review: Any = None) -> str:
+        """Pick where a surfed video should be shared (v2.14).
+
+        1. 有 ★L3 私聊（且其主动消息开关开启）时优先私聊；
+        2. 开启 ``surf_share_allow_groups`` 后，回退到「已开启主动回复的活跃群聊」，
+           并优先选择群聊近期滑窗消息与视频 ``tags / title`` 有话题交集的群。
+        """
+        cfg = self._surf_share_cfg()
+        try:
+            target = await self._latest_allowed_l3_umo(soul)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[OnlyYou] L3 share target lookup failed: {exc}")
+            target = ""
+        if target:
+            return target
+        if not self._cfg_bool_value(cfg.get("surf_share_allow_groups", False), False):
+            return ""
+        manager = getattr(self, "user_relation", None)
+        lister = getattr(manager, "list_groups", None) if manager is not None else None
+        if not callable(lister):
+            return ""
+        try:
+            groups = lister(str(getattr(soul, "soul_id", "") or ""))
+            if inspect.isawaitable(groups):
+                groups = await groups
+        except Exception as exc:  # noqa: BLE001 - never block the share gate
+            logger.debug(f"[OnlyYou] list_groups failed: {exc}")
+            return ""
+
+        video = getattr(review, "video", None)
+        video_terms: list[str] = []
+        if video is not None:
+            for tag in list(getattr(video, "tags", []) or [])[:6]:
+                video_terms.extend(self._topic_terms(str(tag)))
+            video_terms.extend(self._topic_terms(str(getattr(video, "title", "") or "")))
+            matched = str(getattr(video, "matched_preference", "") or "")
+            if matched:
+                video_terms.extend(self._topic_terms(matched))
+        video_terms = list(dict.fromkeys(video_terms))[:12]
+
+        now = time.time()
+        best_umo = ""
+        best_score = float("-inf")
+        for group in list(groups or [])[:20]:
+            if group is None:
+                continue
+            umo = str(getattr(group, "umo", "") or "")
+            if not umo or not self._umo_is_group(umo):
+                continue
+            if not bool(getattr(group, "proactive_enabled", True)):
+                continue
+            last_active = int(getattr(group, "last_active_at", 0) or 0)
+            # 只考虑近期仍活跃的群（7 天内有消息）；0 = 未知，交给后面的话题分。
+            if last_active and (now - last_active) > 7 * 86400:
+                continue
+            overlap = 0
+            if video_terms:
+                window_text = ""
+                try:
+                    window_text = " ".join(
+                        str(item or "")
+                        for item in self.session_buffer.get_window_contents(umo)
+                    )
+                except Exception:  # noqa: BLE001
+                    window_text = ""
+                overlap = sum(1 for term in video_terms if term and term in window_text)
+            # 话题交集优先，其次最近活跃程度（7 天内归一化到 0~7）。
+            freshness = max(0.0, 7.0 - (now - last_active) / 86400.0) if last_active else 0.0
+            score = overlap * 10.0 + freshness
+            if score > best_score:
+                best_score = score
+                best_umo = umo
+        if best_umo:
+            logger.info(
+                f"[OnlyYou] SURF share target = group {best_umo} "
+                f"(topic score {best_score:.1f})"
+            )
+        return best_umo
 
     def _surfing_enabled(self, soul: Any) -> bool:
         """Per-Soul cyber-surfing switch (``settings.surfing_enabled``, default True)."""
@@ -2609,13 +2962,56 @@ class OnlyYouPlugin(Star):
                 blocked_platforms=blocked_platforms,
             )
 
+    async def _build_surf_share_media(
+        self, soul: Any, video: Any, review: Any = None
+    ) -> tuple[Optional[str], Optional[str]]:
+        """Decide the cover image / raw video URLs for one surf share (v2.14).
+
+        - ``send_raw_video`` + 时长 <= 180s + 成功解析直链 -> 发视频（失败回退封面）；
+        - ``share_attach_cover`` -> 附带封面图（图文卡片）；
+        - 两者都不满足 -> 纯文本分享。
+        """
+        cfg = self._surf_share_cfg()
+        attach_cover = self._cfg_bool_value(cfg.get("share_attach_cover", True), True)
+        send_raw_video = self._cfg_bool_value(cfg.get("send_raw_video", True), True)
+        cover_url = str(getattr(video, "cover_url", "") or "").strip()
+        if not attach_cover:
+            cover_url = ""
+        video_url = ""
+        try:
+            duration = int(getattr(video, "duration_sec", 0) or 0)
+        except (TypeError, ValueError):
+            duration = 0
+        if send_raw_video and 0 < duration <= 180:
+            stream = str(getattr(video, "raw_stream_url", "") or "").strip()
+            if not stream:
+                resolver = getattr(self.surfing_pipeline, "resolve_video_stream", None)
+                if callable(resolver):
+                    try:
+                        stream = (
+                            await resolver(
+                                str(getattr(video, "platform", "") or ""),
+                                str(getattr(video, "video_id", "") or ""),
+                                duration,
+                            )
+                            or ""
+                        )
+                    except Exception as exc:  # noqa: BLE001 - text fallback remains
+                        logger.debug(f"[OnlyYou] share video resolve failed: {exc}")
+                        stream = ""
+            video_url = stream
+        return (cover_url or None, video_url or None)
+
     async def _maybe_share_surfed_video(
         self, soul: Any, run: Any, current_slot: Any, review: Any
     ) -> bool:
-        """Share one surfed video to the latest ★L3 only when all v2.8 gates pass.
+        """Share one surfed video when all v2.8/v2.14 gates pass.
 
         Gates: not a degraded vision fallback + video never shared before +
         ``score >= surf_share_min_score`` + surf-share cooldown + IDLE_ROAM cooldown.
+        Target: most recent allowed ★L3 private chat, or (``surf_share_allow_groups``)
+        an active group with proactive replies enabled and topical overlap.
+        Media: raw video (<=180s) -> cover image card -> plain text degradation.
         """
         try:
             if review is None:
@@ -2652,6 +3048,13 @@ class OnlyYouPlugin(Star):
                 min_score = int(surf_cfg.get("surf_share_min_score", 80) or 80)
             except (TypeError, ValueError):
                 min_score = 80
+            try:
+                # Keep the effective share threshold consistent with the pipeline
+                # (v2.14 three-tier routing: share tier must never sit below memory tier).
+                memory_min = int(surf_cfg.get("surf_memory_min_score", 65) or 65)
+            except (TypeError, ValueError):
+                memory_min = 65
+            min_score = max(min_score, memory_min)
             try:
                 score = int(getattr(review, "score", 0) or 0)
             except (TypeError, ValueError):
@@ -2699,11 +3102,15 @@ class OnlyYouPlugin(Star):
                 )
                 return False
 
-            target_umo = await self._latest_allowed_l3_umo(soul)
+            picker = getattr(self, "_pick_surf_share_target", None)
+            if callable(picker):
+                target_umo = await picker(soul, review)
+            else:  # pragma: no cover - duck-typed fakes without the v2.14 picker
+                target_umo = await self._latest_allowed_l3_umo(soul)
             if not target_umo:
                 logger.info(
-                    "[OnlyYou] SURF share skipped: no ★L3 private session with "
-                    "proactive messages enabled"
+                    "[OnlyYou] SURF share skipped: no ★L3 private session / "
+                    "allowed active group with proactive messages enabled"
                 )
                 return False
 
@@ -2725,14 +3132,28 @@ class OnlyYouPlugin(Star):
             if not msg:
                 return False
             audio_path = await self._maybe_synthesize_proactive(msg, soul)
-            sent = await self.platform_bridge.send_proactive_message(
-                umo=target_umo,
-                text=msg,
-                session_buffer=self.session_buffer,
-                soul_name=soul.name,
-                audio_path=audio_path,
-                on_overflow_callback=getattr(self, "_on_window_overflow", None),
-            )
+            builder = getattr(self, "_build_surf_share_media", None)
+            if callable(builder):
+                image_url, video_share_url = await builder(soul, video, review)
+            else:  # pragma: no cover - duck-typed fakes without the v2.14 helper
+                image_url = str(getattr(video, "cover_url", "") or "") or None
+                video_share_url = str(getattr(video, "raw_stream_url", "") or "") or None
+            share_url = str(getattr(video, "share_url", "") or "").strip()
+            if not video_share_url and share_url and share_url not in msg:
+                # 封面图文 / 纯文本形态：把原视频链接补在吐槽后面。
+                msg = f"{msg}\n🔗 {share_url}"
+            send_kwargs: dict[str, Any] = {
+                "umo": target_umo,
+                "text": msg,
+                "session_buffer": self.session_buffer,
+                "soul_name": soul.name,
+                "audio_path": audio_path,
+                "on_overflow_callback": getattr(self, "_on_window_overflow", None),
+            }
+            if _callable_accepts_media(self.platform_bridge.send_proactive_message):
+                send_kwargs["image_url"] = image_url
+                send_kwargs["video_url"] = video_share_url
+            sent = await self.platform_bridge.send_proactive_message(**send_kwargs)
             if sent:
                 shared_ids.add(video_id)
                 last_share_map[soul_id] = now
@@ -2953,6 +3374,13 @@ class OnlyYouPlugin(Star):
                 logger.debug(f"[OnlyYou] suppress non-chat event failed: {exc}")
             return
 
+        # v2.14: a shared video link makes some main models prepend a plan; disable
+        # streaming for this turn so the response hook can clean the final text.
+        try:
+            self._maybe_disable_streaming_for_video_link(event)
+        except Exception as exc:  # noqa: BLE001 - never block the gate
+            logger.debug(f"[OnlyYou] prepare shared-video turn failed: {exc}")
+
         msg_str = (getattr(event, "message_str", "") or "").strip()
         if not msg_str:
             # AstrBot folds ``At`` components out of ``message_str``: an "@bot" ping
@@ -3105,6 +3533,121 @@ class OnlyYouPlugin(Star):
     # ==========================================================================
     # 2. Context & Token Budget Hook (`on_llm_request`)
     # ==========================================================================
+    def _maybe_disable_streaming_for_video_link(self, event: Any) -> None:
+        """Disable platform streaming for a turn that shares a video link (v2.14).
+
+        Streaming bypasses ``on_llm_response`` / pre-send hooks, so a model that
+        prepends an English/Chinese plan would leak it to the user.  Turning streaming
+        off for this single turn lets the response hook strip the plan reliably.
+        """
+        try:
+            surf_cfg = dict(self.config.get("surfing_config") or {})
+        except Exception:  # noqa: BLE001 - duck-typed config in tests
+            surf_cfg = {}
+        if not self._cfg_bool_value(surf_cfg.get("parse_user_shared_links", True), True):
+            return
+        text = str(getattr(event, "message_str", "") or "")
+        try:
+            targets = extract_video_targets(text, raw_event=event)
+        except Exception:  # noqa: BLE001 - parsing must never break the gate
+            return
+        if not targets:
+            return
+        setter = getattr(event, "set_extra", None)
+        if not callable(setter):
+            return
+        try:
+            setter("enable_streaming", False)
+            logger.info("[OnlyYou] streaming disabled for shared-video turn")
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _inject_shared_video_context(
+        self, event: Any, req: Any, soul: Any, umo: str
+    ) -> None:
+        """v2.14 聊天「双向看片」：用户发视频链接时自动点开看并注入看片上下文。
+
+        Runs inside ``on_llm_request`` — i.e. only after the three-state gate and the
+        group atmosphere decision already confirmed this turn needs a reply.
+        """
+        try:
+            getter = getattr(event, "get_extra", None)
+            if callable(getter) and getter("onlyyou_shared_video_injected"):
+                return
+        except Exception:  # noqa: BLE001 - fake events may not support extras
+            pass
+        try:
+            surf_cfg = dict(self.config.get("surfing_config") or {})
+        except Exception:  # noqa: BLE001
+            surf_cfg = {}
+        if not self._cfg_bool_value(surf_cfg.get("parse_user_shared_links", True), True):
+            return
+        pipeline = getattr(self, "surfing_pipeline", None)
+        inspector = getattr(pipeline, "inspect_shared_video", None)
+        if not callable(inspector):
+            return
+        text = str(
+            getattr(event, "message_str", "")
+            or getattr(req, "prompt", "")
+            or ""
+        )
+        try:
+            targets = extract_video_targets(text, raw_event=event)
+        except Exception as exc:  # noqa: BLE001 - link parsing must never break a reply
+            logger.debug(f"[OnlyYou] shared video link parse failed: {exc}")
+            return
+        if not targets:
+            return
+        platform, target = targets[0]
+        try:
+            review = await inspector(
+                platform=platform, target=target, soul=soul, umo=umo
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[OnlyYou] inspect shared video failed: {exc}")
+            return
+        if review is None:
+            return
+        video = getattr(review, "video", None)
+        if video is None:
+            return
+        block = SHARED_VIDEO_CONTEXT_PROMPT.format(
+            video_title=str(getattr(video, "title", "") or "未命名视频"),
+            platform=str(getattr(video, "platform", "") or platform),
+            video_author=str(getattr(video, "author", "") or "未知作者"),
+            duration=_format_duration_text(getattr(video, "duration_sec", 0)),
+            play_count=int(getattr(video, "play_count", 0) or 0) or "未知",
+            like_count=int(getattr(video, "like_count", 0) or 0) or "未知",
+            visual_notes=str(getattr(review, "visual_notes", "") or "（没看清画面）"),
+            danmaku=" / ".join(list(getattr(video, "danmaku_sample", []) or [])[:8])
+            or "（没抓到弹幕）",
+            hot_comments=" / ".join(list(getattr(video, "hot_comments", []) or [])[:5])
+            or "（没抓到热评）",
+            commentary=str(getattr(review, "commentary", "") or ""),
+        )
+        # 采用「记忆补注 + 最高优先级输出约束」；实测部分主模型会把看片资料当成新任务
+        # 先输出一段计划，因此在 system prompt 顶部显式禁止任何思考 / 计划 / 工具说明。
+        try:
+            current = str(getattr(req, "system_prompt", "") or "")
+            directive = (
+                "【最高优先级】你是角色本人，直接输出要发给对方的中文口语回复；"
+                "禁止输出任何思考过程、分析、计划、英文说明、工具说明或对背景资料的解释。\n\n"
+            )
+            req.system_prompt = (directive + current + "\n\n" + block).strip()
+        except Exception as exc:  # noqa: BLE001 - a read-only request degrades
+            logger.debug(f"[OnlyYou] shared video context injection failed: {exc}")
+            return
+        logger.info(
+            f"[OnlyYou] injected shared video context: {platform} "
+            f"{getattr(video, 'video_id', '')} score={getattr(review, 'score', 0)}"
+        )
+        try:
+            setter = getattr(event, "set_extra", None)
+            if callable(setter):
+                setter("onlyyou_shared_video_injected", True)
+        except Exception:  # noqa: BLE001
+            pass
+
     @filter.on_llm_request()
     async def on_llm_request_hook(self, event: AstrMessageEvent, req: ProviderRequest):
         """
@@ -3141,6 +3684,12 @@ class OnlyYouPlugin(Star):
             current_slot=current_slot,
         )
 
+        # v2.14: 三态门禁 / 读空气已确认本轮需要回复 -> 用户发来的视频链接自动看片。
+        try:
+            await self._inject_shared_video_context(event, req, soul, umo)
+        except Exception as exc:  # noqa: BLE001 - never block the reply
+            logger.warning(f"[OnlyYou] shared video context hook failed: {exc}")
+
     # ==========================================================================
     # 3. Response Recording & Mutation Monologue Consumption (`on_llm_response`)
     # ==========================================================================
@@ -3154,6 +3703,25 @@ class OnlyYouPlugin(Star):
 
         umo = getattr(event, "unified_msg_origin", "") or "default_umo"
         soul = await self.soul_manager.resolve_soul(umo=umo, allow_llm_seed=False)
+
+        # v2.14: some models prepend an English plan when the shared-video memory
+        # block is present; strip it before recording / sending the reply.
+        try:
+            shared_video_turn = bool(event.get_extra("onlyyou_shared_video_injected"))
+        except Exception:  # noqa: BLE001 - fake events may not support extras
+            shared_video_turn = False
+        if shared_video_turn:
+            cleaned = _strip_leading_model_plan(reply_text)
+            if cleaned != reply_text:
+                logger.info(
+                    "[OnlyYou] stripped %d chars of model plan from shared-video reply",
+                    len(reply_text) - len(cleaned),
+                )
+                reply_text = cleaned
+                try:
+                    resp.completion_text = cleaned
+                except Exception as exc:  # noqa: BLE001 - recording still uses cleaned
+                    logger.debug(f"[OnlyYou] rewrite completion_text failed: {exc}")
 
         self.session_buffer.record_assistant_message(
             umo=umo,

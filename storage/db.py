@@ -238,10 +238,18 @@ class DatabaseManager:
                 score INTEGER NOT NULL DEFAULT 75,
                 commentary TEXT NOT NULL DEFAULT '',
                 worth_sharing INTEGER NOT NULL DEFAULT 1,
-                watched_at INTEGER NOT NULL
+                watched_at INTEGER NOT NULL,
+                snapshots_json TEXT NOT NULL DEFAULT '[]',
+                danmaku_json TEXT NOT NULL DEFAULT '[]',
+                matched_preference TEXT NOT NULL DEFAULT '',
+                play_count INTEGER NOT NULL DEFAULT 0,
+                like_count INTEGER NOT NULL DEFAULT 0,
+                duration_sec INTEGER NOT NULL DEFAULT 0
             );
             """
         )
+        # v2.14: 雪碧图 / 弹幕抽样 / 播放点赞 / 命中偏好 / 时长（幂等迁移旧库）。
+        await self._ensure_surfing_columns()
 
     async def _table_columns(self, table: str) -> set[str]:
         """Return the existing column names of ``table`` (empty set on failure)."""
@@ -302,6 +310,42 @@ class DatabaseManager:
         )
         await self.execute(
             "CREATE INDEX IF NOT EXISTS idx_memories_type ON memories(memory_type);"
+        )
+
+    async def _ensure_surfing_columns(self) -> None:
+        """v2.14 幂等迁移 ``surfing_history`` 的看片细节字段。
+
+        旧版本只存标题 / 热评 / 观后感；「两阶段立体看片」还需要：
+        ``snapshots_json``（官方剧情雪碧图 URL）、``danmaku_json``（高能弹幕抽样）、
+        ``matched_preference``（命中的角色冲浪偏好）、``play_count`` / ``like_count``
+        （播放点赞元数据）、``duration_sec``（分享时判断能否直发视频）。
+        """
+        columns = await self._table_columns("surfing_history")
+        if not columns:
+            return
+        await self._ensure_column(
+            "surfing_history", "snapshots_json",
+            "snapshots_json TEXT NOT NULL DEFAULT '[]'", columns,
+        )
+        await self._ensure_column(
+            "surfing_history", "danmaku_json",
+            "danmaku_json TEXT NOT NULL DEFAULT '[]'", columns,
+        )
+        await self._ensure_column(
+            "surfing_history", "matched_preference",
+            "matched_preference TEXT NOT NULL DEFAULT ''", columns,
+        )
+        await self._ensure_column(
+            "surfing_history", "play_count",
+            "play_count INTEGER NOT NULL DEFAULT 0", columns,
+        )
+        await self._ensure_column(
+            "surfing_history", "like_count",
+            "like_count INTEGER NOT NULL DEFAULT 0", columns,
+        )
+        await self._ensure_column(
+            "surfing_history", "duration_sec",
+            "duration_sec INTEGER NOT NULL DEFAULT 0", columns,
         )
 
     async def _ensure_user_columns(self) -> None:

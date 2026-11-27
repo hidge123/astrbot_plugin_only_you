@@ -158,6 +158,18 @@
 - **好感曲线**：`on_any_message` 只解析身份（`resolve_user` 默认不加分）；只有 `on_llm_response_hook` 真正生成回复后才 `record_effective_interaction`——180s 冷却、普通群聊 +0.4 / 直接或私聊 +0.6、好感 ≥ 60 减速、每日 +5.0 封顶；L1→◆L2 必须同时满足互动次数与好感度（默认 40 / 30，均可配）。
 - **主动对话节奏**：`IDLE_ROAM` 冷却默认 120 分钟、触发概率 35%、每日上限 3 条；话题模式 70% 走全新 `PERSONA_TOPIC`（6 个灵感切面：当下行动 / 兴趣癖好 / 居所氛围 / 主业吐槽 / 好奇提问 / 世界观日常），30% 走 `MEMORY_MUSE`（只抽 1 条、72h 内聊过跳过；抽不到就无缝切人设话题，**绝不再回退全量记忆列表硬抽**）；最近 5 条主动消息写入运行态并作为负面约束注入 Prompt，禁止重复话题与相同句首 / 句尾用字。
 
+### ㉑ 赛博冲浪深度升级：千人千面推荐 · 立体看片 · 双向看片（v2.14）
+
+- **千人千面推荐源（B 站三路混合）**：人设关键词搜索（`wbi/search/type`，随机排序 / 页码，约占 60% 候选）+ Cookie 首页个性化推荐（`wbi/index/top/feed/rcmd`，随机 `fresh_idx`）+ 全站热门随机翻页（`popular`，`pn=1..5`，跳过已看）；轻量内置 WBI 签名（`img_key` / `sub_key` 内存缓存 6h，失败平滑降级免签名），无重型依赖。
+- **抖音真实热点**：优先对接 `douyin_api_base` 解析服务（`fetch_hot_search_result` / `hybrid/video_data` / `fetch_video_comments`），回退 `iesdouyin.com` 公开热点视频 / 热点词榜单，并按角色 `surfing_preferences` 做偏好相关性排序。
+- **按角色持久化去重**：`surfing_history` 的 `(soul_id, video_id)` 是唯一真源，`_get_watched_ids(soul_id)` 首次访问从 SQLite 加载并缓存——插件重启绝不重复刷同一角色的已看视频，不同角色互不影响；线上请求失败返回空列表、本次心跳静默跳过，**不再把写死的假视频写进数据库与记忆**（仅显式离线模式保留 fixture）。
+- **两阶段拟人看片**：① 按角色卡 `surfing_preferences / hobbies / likes` 加分、命中 `dislikes`（雷点）直接划走，不浪费 Vision Token；② 补全 B 站官方 `videoshot` 剧情多帧雪碧图 + 高能弹幕抽样（8~12 条，按时间分布与频次）+ 热评，把 **封面 + 剧情拼图 + 弹幕 + 热评 + 播放点赞** 一起喂给 Vision 模型，Prompt 强制评分拉开区分度（`<65` 无感 / `65~79` 日常 / `80~87` 值得分享 / `>=88` 神作）。无官方雪碧图且已解析 `raw_stream_url` 时，可选 FFmpeg 抽 9 帧拼 3×3 九宫格兜底，看片结束自动清理临时图。
+- **三级评分记忆分流**（`surf_memory_min_score` 默认 65 / `surf_share_min_score` 默认 80 / `surf_mutation_min_score` 默认 88）：低分只写 `surfing_history` 做去重与 Pages 记录（不污染 T1）；日常消遣写 T1 `importance=3`；高分好片写 T1 `importance=5`（附画面梗点）+ 进入分享门闸 + 「刷片上头」加钟。
+- **聊天双向看片**：用户发来 B 站 / 抖音链接、`b23.tv` / `v.douyin.com` 短链、裸 `BV` 番号或小程序卡片时，`on_llm_request` 在确认本轮要回复后自动点开看片，并在 System Prompt 注入一条「刚看过」的看片记忆（标题 / 作者 / 画面笔记 / 弹幕 / 热评 / 第一人称感受）；本角色已看过的视频直接复用历史观后感，**0 延迟秒回**。该回合会自动关闭平台流式输出并清理部分模型先输出的「思考 / 计划」前缀，避免把内部推理发给用户。开关：`parse_user_shared_links`（默认开）。
+- **多形态分享**：`send_raw_video`（默认开）→ 时长 ≤180s 且解析出无水印直链时先发 `Video`，失败自动回退封面图；`share_attach_cover`（默认开）→ 封面 `Image` + 文案图文卡片（平台不支持混排时自动拆图 + 文）；任何媒体异常都平滑回退纯文本，分享绝不丢失。`surf_share_allow_groups`（默认关）开启后，找不到 ★L3 私聊时可按「群聊近期话题与视频标签交集」分享到已开启主动回复的活跃群聊。
+- **Pages 冲浪页**：视频卡片展示高能弹幕摘要，分享弹窗展示画面笔记 / 完整弹幕 / 网友热评，并支持选择发送方式（跟随后台设置 / 封面图文 + 链接 / 尝试直发视频 / 仅纯文本）。
+- **存储**：`surfing_history` 幂等新增 `snapshots_json` / `danmaku_json` / `matched_preference` / `play_count` / `like_count` / `duration_sec`（旧库自动 `ALTER TABLE` 补齐，旧记录零影响）。
+
 ---
 
 ## 2. 数据与磁盘架构（v2.8）

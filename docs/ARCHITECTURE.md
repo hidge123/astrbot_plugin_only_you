@@ -418,9 +418,19 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 
 ### 10.1 赛博冲浪（仅 `SURF` / IDLE 心跳）
 
-`CyberSurfingPipeline.surf_once()`：按角色 `settings.surfing_sources` 选择平台适配器 → 拉推荐流 + 热评（候选耗尽直接跳过，不回退已看过的视频）→ `vision` 模型评分与第一人称吐槽 → 写入 `surfing_history` 与 T1 记忆 → 高分视频可触发微调 → 满足门禁时分享。
+`CyberSurfingPipeline.surf_once()`（v2.14）：按角色 `settings.surfing_sources` 选择平台适配器 → 拉推荐流（B 站三路混合：人设关键词搜索 ~60% + Cookie 个性化推荐 + 热门随机翻页；抖音：解析服务 / 公开热点榜单；均跳过 `surfing_history` 已看视频）→ 人设挑片（命中 `dislikes` 直接划走）→ 补全官方剧情雪碧图 / 高能弹幕 / 热评 → `vision` 模型多图评分与第一人称吐槽 → 按评分三级分流写入 `surfing_history` / T1 记忆 → 高分视频可触发微调 → 满足门禁时分享。
 
-**分享五门禁**（全部满足且存在 ★L3 私聊目标才发）：
+**按角色持久化去重**：`_get_watched_ids(soul_id)` 首次访问从 `SELECT video_id FROM surfing_history WHERE soul_id = ?` 加载并进程内缓存；重启后不会重复刷同一角色的已看视频，不同角色互不影响。线上请求失败返回空列表（本次心跳跳过），仅在显式离线模式使用 fixture。
+
+**三级评分记忆分流**（v2.14）：
+
+| 评分 | `surfing_history` | SessionBuffer | T1 记忆 | 分享 / 微调 |
+| :--- | :--- | :--- | :--- | :--- |
+| `< surf_memory_min_score`（默认 65）或 `is_fallback` | ✅（`worth_sharing=0`） | ❌ | ❌ | ❌ |
+| `65 ~ surf_share_min_score-1`（默认 65~79） | ✅ | ✅ | ✅ `importance=3` | ❌ |
+| `>= surf_share_min_score`（默认 80） | ✅（`worth_sharing=1`） | ✅ | ✅ `importance=5` + 画面梗点 | 分享门禁；`>= surf_mutation_min_score`（默认 88）触发加钟 |
+
+**分享五门禁**（全部满足且存在目标会话才发）：
 
 1. 不是视觉兜底结果（`is_fallback=False`）；
 2. 该 `video_id` 未被本角色分享过；
@@ -428,7 +438,9 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 4. 距上次冲浪分享 `>= surf_share_cooldown_minutes`（默认 90）；
 5. 距上次主动搭话 `>= idle_roam_cooldown_minutes`（默认 45）。
 
-分享成功才记录去重与时间戳；失败保留重试。目标 ★L3 还需通过 §7.4 的主动回复开关（`_latest_allowed_l3_umo`），全部关闭时跳过分享并保留重试。总开关与视频源由 Pages「冲浪」页按角色管理（`settings.surfing_enabled` / `settings.surfing_sources`），关闭 SURF 时心跳自动降级为 `IDLE_ROAM`。
+分享成功才记录去重与时间戳；失败保留重试。目标选择（v2.14）由 `_pick_surf_share_target` 决定：优先 ★L3 私聊（需通过 §7.4 主动回复开关）；`surf_share_allow_groups=true` 时回退到已开启主动回复的活跃群聊，并按群聊近期滑窗消息与视频 `tags/title` 的话题交集排序。分享形态按 `send_raw_video`（≤180s 直发 `Video`，失败回退封面）/ `share_attach_cover`（封面 `Image` + 文案图文卡片，不支持混排时拆图 + 文）/ 纯文本三级降级，任何媒体异常都不会丢失分享消息。总开关与视频源由 Pages「冲浪」页按角色管理（`settings.surfing_enabled` / `settings.surfing_sources`），关闭 SURF 时心跳自动降级为 `IDLE_ROAM`。
+
+**聊天双向看片**（v2.14）：`on_llm_request` 在三态门禁 / 读空气确认本轮要回复后，用 `surfing/link_resolver.extract_video_targets` 从消息文本与 OneBot 卡片 / 小程序 payload 中识别 B 站 / 抖音链接（单条消息最多 1 个），调用 `inspect_shared_video`：本角色看过同一 `video_id` 时直接复用历史观后感（0 网络 / 0 LLM），否则拉详情 + 看片并落库；随后向 `system_prompt` 追加一条「刚看过」的看片记忆（标题 / 作者 / 画面笔记 / 弹幕 / 热评 / 第一人称感受）。为避免把「思考 / 计划」发给用户，该回合会在 `on_any_message` 阶段设置 `enable_streaming=false`，并在 `on_llm_response` 清理模型可能前置的英文 / 中文计划段。开关 `parse_user_shared_links`（默认开）。
 
 ### 10.2 群聊读空气与概率/预算门闸（v2.10）
 
@@ -509,7 +521,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 | `atmosphere` | `atmosphere_config` | 接管群聊、防抖秒数、概率门闸与每小时预算、读空气上下文轮数 |
 | `memory` | `memory_and_context_config` | 分级记忆开关、滑窗/提炼/注入预算、单条记忆字数上限、T1 上限与 TTL、召回池与分层配额、去重/替代/强化/晋升阈值、RAG 三权重 |
 | `relationship` | `relationship_config` | L1→L2 自动晋升阈值、好感冷却/日上限/单次增益/减速门槛、群备注与曾用名上限 |
-| `surfing` | `surfing_config` | B站 Cookie、抖音解析接口、直发视频、分享评分/冷却、抓取条数、HTTP 超时、热评数、看片兜底分、冲浪历史保留上限 |
+| `surfing` | `surfing_config` | B站 Cookie、抖音解析接口、聊天视频链接自动看片、直发视频 / 分享附带封面、允许群聊分享、记入记忆最低评分、分享评分 / 冷却、抓取条数、HTTP 超时、热评数、看片兜底分、冲浪历史保留上限 |
 
 **热更新契约**：`settings/save` 先在 Schema 层做类型归一化与范围钳制，写入 SQLite 后
 **原地**更新共享配置字典（保持 dict / 分组对象同一引用），再依次调用各模块可选的
@@ -531,7 +543,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 | `user_relations` | `(soul_id, global_uid)` | 按角色的关系状态（含 `proactive_enabled`） |
 | `umo_soul_bindings` | `umo` | 旧版单会话绑定（仅兼容） |
 | `plugin_settings` | `key` | JSON KV：自治设置 / flag / 运行态 |
-| `surfing_history` | `id` | 已刷视频卡片墙 |
+| `surfing_history` | `id` | 已刷视频卡片墙（v2.14 增 `snapshots_json` / `danmaku_json` / `matched_preference` / `play_count` / `like_count` / `duration_sec`，旧库幂等 ALTER 补齐） |
 
 ### 11.4 `plugin_settings` 关键键
 
