@@ -28,6 +28,36 @@ except ImportError:  # pragma: no cover - local offline tests
             self.url = url
             self.text = text
 
+try:  # v2.14: cover image / raw video components (older AstrBot builds may lack Video)
+    from astrbot.api.message_components import Image, Video
+except ImportError:  # pragma: no cover - local offline tests
+
+    class Image:  # type: ignore[no-redef]
+        def __init__(
+            self,
+            file: Optional[str] = None,
+            url: Optional[str] = None,
+            **kwargs: Any,
+        ):
+            self.file = file
+            self.url = url
+
+        def __repr__(self) -> str:
+            return f"Image({self.file or self.url!r})"
+
+    class Video:  # type: ignore[no-redef]
+        def __init__(
+            self,
+            file: Optional[str] = None,
+            url: Optional[str] = None,
+            **kwargs: Any,
+        ):
+            self.file = file
+            self.url = url
+
+        def __repr__(self) -> str:
+            return f"Video({self.file or self.url!r})"
+
 
 class PlatformBridge:
     """
@@ -312,6 +342,77 @@ class PlatformBridge:
             logger.debug(f"[OnlyYou] split_by_platform_segmented_config fallback: {e}")
             return [text], (0.5, 1.5)
 
+    # ------------------------------------------------------------------
+    # Media components (v2.14: video direct-send / cover image card)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _build_media_component(component_cls: Any, url: str) -> Any:
+        """Build ``Image`` / ``Video`` with whichever kwargs this AstrBot accepts."""
+        if component_cls is None or not url:
+            return None
+        for kwargs in ({"file": url, "url": url}, {"url": url}, {"file": url}):
+            try:
+                return component_cls(**kwargs)
+            except TypeError:
+                continue
+        return None
+
+    @staticmethod
+    def _append_to_chain(chain: Any, item: Any) -> None:
+        """Append a component/text to a ``MessageChain`` across AstrBot versions."""
+        try:
+            chain.message(item)
+            return
+        except (TypeError, AttributeError):
+            pass
+        chain_attr = getattr(chain, "chain", None)
+        if isinstance(chain_attr, list):
+            chain_attr.append(item)
+            return
+        raise TypeError("unsupported MessageChain implementation")
+
+    async def _send_components(
+        self, umo: str, components: list[Any], fallback_text: str = ""
+    ) -> bool:
+        """Send one message chain; falls back to plain text when unsupported."""
+        if self.context is None or not components:
+            return False
+        if MessageChain is not None:
+            try:
+                chain = MessageChain()
+                for component in components:
+                    self._append_to_chain(chain, component)
+                await self.context.send_message(umo, chain)
+                return True
+            except Exception as exc:  # noqa: BLE001 - platform incompatibility
+                logger.debug(f"[OnlyYou] send components chain failed: {exc}")
+                return False
+        if fallback_text:
+            try:
+                await self.context.send_message(umo, fallback_text)
+                return True
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[OnlyYou] send fallback text failed: {exc}")
+        return False
+
+    async def send_video_message(self, umo: str, video_url: str) -> bool:
+        """Send one raw ``Video`` component (``False`` when unsupported/failed)."""
+        if not umo or not video_url or self.context is None:
+            return False
+        component = self._build_media_component(Video, str(video_url))
+        if component is None:
+            return False
+        return await self._send_components(umo, [component])
+
+    async def send_image_message(self, umo: str, image_url: str) -> bool:
+        """Send one cover ``Image`` component (``False`` when unsupported/failed)."""
+        if not umo or not image_url or self.context is None:
+            return False
+        component = self._build_media_component(Image, str(image_url))
+        if component is None:
+            return False
+        return await self._send_components(umo, [component])
+
     async def send_proactive_message(
         self,
         umo: str,
@@ -320,11 +421,23 @@ class PlatformBridge:
         soul_name: str = "Bot",
         audio_path: Optional[str] = None,
         on_overflow_callback: Any = None,
+        image_url: Optional[str] = None,
+        video_url: Optional[str] = None,
     ) -> bool:
         """
         Send a proactive message to `umo` reusing AstrBot's `segmented_reply` config,
         and record the proactive message into `session_buffer` so the bot never forgets
         what it proactively said!
+
+        v2.14 media shapes:
+
+        1. **视频直发** (`video_url` given): send the raw ``Video`` component first,
+           then the segmented commentary; if the platform rejects the video, fall
+           back to the cover ``Image`` (when `image_url` is given).
+        2. **封面图文卡片** (`image_url` only): try ``Image`` + commentary in one
+           rich message chain; if unsupported, split into cover image + text.
+        3. **纯文本保底**: any media failure degrades to the normal text segments so
+           a share is never lost.
 
         When `audio_path` is given (plugin TTS), a `Record` voice message is sent after
         the text segments.
@@ -339,21 +452,46 @@ class PlatformBridge:
 
         segments, (min_d, max_d) = self.split_by_platform_segmented_config(text, umo=umo)
         sent_any = False
+        rich_card_sent = False
 
-        for idx, seg in enumerate(segments):
-            try:
-                if MessageChain is not None:
-                    chain = MessageChain().message(seg)
+        raw_video = str(video_url or "").strip()
+        raw_image = str(image_url or "").strip()
+        if raw_video:
+            video_sent = await self.send_video_message(umo, raw_video)
+            sent_any = sent_any or video_sent
+            if not video_sent and raw_image:
+                sent_any = (await self.send_image_message(umo, raw_image)) or sent_any
+        elif raw_image:
+            # 首条气泡尝试「封面图 + 文案」图文混排；平台不支持时再拆成图 + 文。
+            image_component = self._build_media_component(Image, raw_image)
+            if image_component is not None and MessageChain is not None:
+                try:
+                    chain = MessageChain()
+                    self._append_to_chain(chain, image_component)
+                    self._append_to_chain(chain, text)
                     await self.context.send_message(umo, chain)
-                else:
-                    await self.context.send_message(umo, seg)
-                sent_any = True
-            except Exception as e:
-                logger.warning(f"[OnlyYou] send_proactive_message to {umo} failed: {e}")
-                break
+                    rich_card_sent = True
+                    sent_any = True
+                except Exception as exc:  # noqa: BLE001 - fall back to split sends
+                    logger.debug(f"[OnlyYou] rich share card failed, splitting: {exc}")
+            if not rich_card_sent:
+                sent_any = (await self.send_image_message(umo, raw_image)) or sent_any
 
-            if idx < len(segments) - 1:
-                await asyncio.sleep(random.uniform(min_d, max_d))
+        if not rich_card_sent:
+            for idx, seg in enumerate(segments):
+                try:
+                    if MessageChain is not None:
+                        chain = MessageChain().message(seg)
+                        await self.context.send_message(umo, chain)
+                    else:
+                        await self.context.send_message(umo, seg)
+                    sent_any = True
+                except Exception as e:
+                    logger.warning(f"[OnlyYou] send_proactive_message to {umo} failed: {e}")
+                    break
+
+                if idx < len(segments) - 1:
+                    await asyncio.sleep(random.uniform(min_d, max_d))
 
         if audio_path:
             sent_audio = await self.send_voice_message(

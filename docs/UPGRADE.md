@@ -428,6 +428,17 @@ docker start astrbot
 - **失败降级**：判断模型未配置 / 缺 Key / HTTP 失败时，读空气退回「提到角色名或冲浪偏好」启发式，并记 warning；不会阻塞消息管线。
 - **回滚**：旧版插件只识别 `main`/`decision` 键。回退前请恢复 `/root/astrbot_backups/` 中的插件目录与 `only_you.db` 备份，或至少把旧版可读的模型配置重新写回；直接回退可能让对话模型回落到 AstrBot 平台默认模型。
 
+### 11.11 v2.14：赛博冲浪深度升级（B 站 + 抖音）
+
+- **新增配置（Pages「设置 → 冲浪抓取」，保存后热更新）**：`parse_user_shared_links`（聊天里的视频链接自动看片，默认开）、`surf_memory_min_score`（记入 T1 记忆最低评分，默认 65）、`share_attach_cover`（分享附带封面图，默认开）、`surf_share_allow_groups`（允许向开启主动回复的活跃群聊分享，默认关）。旧配置未改动的用户行为基本不变：低分视频不再写入 T1，分享形态多了「直发视频 / 封面图文」两级降级。
+- **数据库**：`surfing_history` 幂等新增 `snapshots_json` / `danmaku_json` / `matched_preference` / `play_count` / `like_count` / `duration_sec`（启动时 `ALTER TABLE` 自动补齐，旧记录取默认值，无需手工迁移）。旧库若迁移失败，写入会自动回退到旧 14 列 SQL，去重与 Pages 记录不会丢。
+- **去重语义变化**：由进程级单集合改为按角色 SQLite 持久化（`surfing_history` 的 `(soul_id, video_id)`）。升级后**每个角色不会重复刷它自己看过的视频**；不同角色仍各自独立。清空 / 删除冲浪记录只影响 Pages 展示，不改变「已经看过」的判定（重启后按库内记录重新加载）。
+- **线上假数据移除**：B 站 / 抖音请求失败时返回空列表、本次心跳静默跳过，不再写入写死的示例视频；离线 fixture 只在显式离线模式 / 无 `httpx` 的单测环境启用。若升级后冲浪记录变少，请检查服务器能否访问 B 站 / 抖音（B 站 WBI 接口失败会自动降级热门流）。
+- **B 站风控**：数据中心 IP 直接请求详情接口会返回 `-412 request was banned`；适配器现在会自动获取匿名 `buvid3/buvid4`（`finger/spi`，进程内缓存 12h）并随请求发送，无需登录 Cookie。填写 `bili_cookie` 仍可提高限额与稳定性。
+- **抖音数据源**：抖音公开 Web/SSR 接口目前只返回 JS 空壳或空 `aweme_list`，热点视频与单视频详情需要可用的 `douyin_api_base` 解析服务（`Douyin_TikTok_Download_API` 兼容端点；若使用新版 `api.douyin.wtf` 需其 API Key）。未配置可用服务时，抖音推荐流返回空列表、本次心跳静默跳过，不会写入假数据；聊天中的抖音链接也会跳过看片，不影响其他回复。
+- **聊天视频链接**：需要 `httpx` 与可用的主 / 视觉模型；目标会话的三角色门禁与读空气仍先生效（只有本轮要回复时才会点开看片）。已看过的视频复用历史观后感，不额外消耗 Token。
+- **回滚**：回退旧版时新增列与配置键会被忽略（旧版 SQL 不读新列）；`VideoItem` 新字段带默认值，旧版代码不受影响。建议回滚前备份 `only_you.db`。
+
 ---
 
 ## 12. FAQ

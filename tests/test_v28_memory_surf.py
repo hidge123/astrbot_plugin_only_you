@@ -788,7 +788,7 @@ class TestSurfOnceCycle(SurfingPipelineTestBase):
         assert review.score == 90
         assert review.is_fallback is False
         assert review.video.title == "超搞笑的翻车现场"
-        assert self.pipeline._watched_ids == {"bv-success"}
+        assert self.pipeline._watched_ids_by_soul == {"soul-surf": {"bv-success"}}
         assert self.adapter_calls["bilibili"] == 1
         assert self.adapter_calls["douyin"] == 0
         assert len(self.vision.calls) == 1

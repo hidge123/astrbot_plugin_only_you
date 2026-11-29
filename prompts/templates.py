@@ -450,3 +450,6 @@ PROACTIVE_CHAT_PROMPT = """你是【{soul_name}】（人设：{soul_archetype}�
 
 ## 要求
 请直接输出你要发送的话（口语化、自然、像真实网友随手发微信/QQ一样，不要带引号或前缀解释，控制在 40 字以内）："""
+
+
+SHARED_VIDEO_CONTEXT_PROMPT = """（你刚看过对方发来的视频《{video_title}》（{platform}，UP/作者：{video_author}，时长：{duration}）：画面是{visual_notes}；弹幕在刷「{danmaku}」；热评说「{hot_comments}」。你当时的感受：{commentary}）"""

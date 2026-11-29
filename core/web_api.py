@@ -101,6 +101,19 @@ def _as_bool(value: Any, default: bool = False) -> bool:
     return default
 
 
+def _accepts_media_kwargs(fn: Any) -> bool:
+    """Whether a duck-typed ``send_proactive_message`` takes image/video params."""
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):  # pragma: no cover - exotic callables
+        return False
+    if any(
+        item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values()
+    ):
+        return True
+    return "image_url" in parameters and "video_url" in parameters
+
+
 def _umo_kind(umo: Any) -> str:
     """``"group"`` / ``"private"`` from an AstrBot UMO (contract §6.2 session item)."""
     parts = str(umo or "").split(":")
@@ -2940,6 +2953,20 @@ class OnlyYouWebAPI:
             result.append(data)
         return result
 
+    def _surfing_share_settings(self) -> dict[str, bool]:
+        """v2.14 share media switches (`send_raw_video` / `share_attach_cover`)."""
+        try:
+            cfg = dict(self.plugin.config.get("surfing_config") or {})
+        except Exception:  # noqa: BLE001 - duck-typed config in tests
+            cfg = {}
+        return {
+            "send_raw_video": _as_bool(cfg.get("send_raw_video", True), True),
+            "share_attach_cover": _as_bool(cfg.get("share_attach_cover", True), True),
+            "surf_share_allow_groups": _as_bool(
+                cfg.get("surf_share_allow_groups", False), False
+            ),
+        }
+
     async def api_surfing_list_and_trigger(self) -> dict[str, Any]:
         try:
             await self.plugin._ensure_initialized()
@@ -2959,6 +2986,8 @@ class OnlyYouWebAPI:
                         "surfing_enabled": self._soul_surfing_enabled(soul),
                         # v2.8.3: per-soul background video sources (Pages-owned).
                         "surfing_sources": self._soul_surfing_sources(soul),
+                        # v2.14: share media switches (manual share modal hints).
+                        "share_settings": self._surfing_share_settings(),
                         "soul_id": str(getattr(soul, "soul_id", "") or ""),
                     }
                 )
@@ -3049,6 +3078,9 @@ class OnlyYouWebAPI:
             if action == "share":
                 video_id = str(body.get("video_id") or "").strip()
                 target_umo = str(body.get("target_umo") or "").strip()
+                share_mode = str(body.get("share_mode") or "auto").strip().lower()
+                if share_mode not in ("auto", "cover", "video", "text"):
+                    share_mode = "auto"
                 if not target_umo and self.plugin._known_l3_umos:
                     target_umo = next(iter(self.plugin._known_l3_umos.values()))
                 if not target_umo and self.plugin.session_buffer._windows:
@@ -3062,6 +3094,55 @@ class OnlyYouWebAPI:
                 if not target_vid:
                     return err_response("未找到可分享的视频")
 
+                settings = self._surfing_share_settings()
+                attach_cover = settings["share_attach_cover"]
+                try:
+                    duration = int(target_vid.get("duration_sec") or 0)
+                except (TypeError, ValueError):
+                    duration = 0
+                image_url = str(target_vid.get("cover_url") or "").strip()
+                video_url = ""
+                media_mode = "text"
+                if share_mode in ("auto", "video"):
+                    want_video = share_mode == "video" or settings["send_raw_video"]
+                    # auto 模式严格按「时长 <= 180s」；手动选择直发时允许未知时长尝试解析。
+                    duration_ok = (
+                        0 < duration <= 180
+                        if share_mode == "auto"
+                        else duration <= 180
+                    )
+                    if want_video and duration_ok:
+                        resolver = getattr(
+                            self.plugin.surfing_pipeline, "resolve_video_stream", None
+                        )
+                        if callable(resolver):
+                            try:
+                                video_url = (
+                                    await resolver(
+                                        str(target_vid.get("platform") or ""),
+                                        str(target_vid.get("video_id") or ""),
+                                        duration,
+                                    )
+                                    or ""
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                logger.debug(f"[OnlyYou] manual share resolve failed: {exc}")
+                                video_url = ""
+                if share_mode == "cover":
+                    video_url = ""
+                if share_mode == "text":
+                    image_url = ""
+                if video_url:
+                    media_mode = "video"
+                elif image_url:
+                    media_mode = "image"
+                else:
+                    video_url = ""
+                    image_url = ""
+                if media_mode == "image" and not attach_cover and share_mode == "auto":
+                    image_url = ""
+                    media_mode = "text"
+
                 share_text = (
                     f"{target_vid['commentary']}\n"
                     f"📺 《{target_vid['title']}》(UP: {target_vid['author']})\n"
@@ -3069,14 +3150,22 @@ class OnlyYouWebAPI:
                 )
                 sent = False
                 if target_umo:
-                    sent = await self.plugin.platform_bridge.send_proactive_message(
-                        umo=target_umo,
-                        text=share_text,
-                        session_buffer=self.plugin.session_buffer,
-                        soul_name=soul.name,
-                        on_overflow_callback=getattr(
+                    send_kwargs: dict[str, Any] = {
+                        "umo": target_umo,
+                        "text": share_text,
+                        "session_buffer": self.plugin.session_buffer,
+                        "soul_name": soul.name,
+                        "on_overflow_callback": getattr(
                             self.plugin, "_on_window_overflow", None
                         ),
+                    }
+                    if _accepts_media_kwargs(
+                        self.plugin.platform_bridge.send_proactive_message
+                    ):
+                        send_kwargs["image_url"] = image_url or None
+                        send_kwargs["video_url"] = video_url or None
+                    sent = await self.plugin.platform_bridge.send_proactive_message(
+                        **send_kwargs
                     )
                 else:
                     # Record into default session buffer window even when no live platform UMO is active yet
@@ -3102,13 +3191,25 @@ class OnlyYouWebAPI:
                         )
                     except Exception as exc:  # noqa: BLE001 - marking is best effort
                         logger.debug(f"[OnlyYou] mark shared video failed: {exc}")
+                if share_mode == "video" and media_mode != "video":
+                    message = (
+                        f"未能解析《{target_vid['title']}》的视频直链，"
+                        f"已回退为{('封面图文' if media_mode == 'image' else '纯文本')}分享"
+                    )
+                else:
+                    message = (
+                        f"已将《{target_vid['title']}》分享至会话 "
+                        f"{target_umo or '当前默认窗口'}"
+                    )
                 return ok_response(
                     {
                         "sent": sent,
                         "target_umo": target_umo or "default_umo",
                         "share_text": share_text,
+                        "share_mode": share_mode,
+                        "media_mode": media_mode,
                     },
-                    message=f"已将《{target_vid['title']}》分享至会话 {target_umo or '当前默认窗口'}",
+                    message=message,
                 )
 
             # Default action: `surf` (trigger Bilibili or Douyin surfing)
@@ -3128,7 +3229,9 @@ class OnlyYouWebAPI:
             items = await self.plugin.surfing_pipeline.list_history(soul_id=soul.soul_id)
             sched_payload = await self._build_schedule_payload(soul)
             if review is None:
-                return err_response("本次冲浪未能拉取到新视频，请检查配置或状态门禁")
+                return err_response(
+                    "本次冲浪没有可看的新视频（候选已全部看过 / 均命中角色雷点，或视频源暂时不可用）"
+                )
             return ok_response(
                 {
                     "review": review.to_dict(),
