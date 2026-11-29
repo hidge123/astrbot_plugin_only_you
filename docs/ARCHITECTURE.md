@@ -85,7 +85,7 @@ OnlyYou/
 │   ├── platform_bridge.py       # 唤醒决策、平台实例枚举、分段回复、主动消息 / 语音
 │   ├── runtime_state.py         # runtime_state_v1 快照（去重 / 冷却 / ★L3 目标）
 │   ├── web_api.py               # 34 条 Plugin Pages 后端路由
-│   └── atmosphere_reader.py     # 防抖窗口、引用/@ 解线团、五维读空气、概率与每小时预算门闸
+│   └── atmosphere_reader.py     # 群聊 / 私聊防抖、引用/@ 解线团、五维读空气、概率与每小时预算门闸
 ├── views/console/               # 9 页控制台（无构建 classic script）
 ├── surfing/
 │   ├── pipeline.py              # 冲浪流水线（仅 IDLE）
@@ -128,7 +128,7 @@ class UserTier(int, Enum):   L1_NORMAL=1 | L2_IMPORTANT=2 | L3_CORE=3
 | `BUSY` | 拦截 | 放行（群聊需 @/引用或 L3 才回） | 放行 |
 | `IDLE` | 放行 | 放行 | 放行 |
 
-- 私聊放行后直接回复；群聊放行后：@ / 唤醒 / 引用与 `BUSY` 特判直接裁决，其他普通消息先过 §10.2 的概率/预算门闸，再进入防抖与五维读空气。
+- 私聊放行后先过 §10.2 的私聊静默窗口（默认 2s），由最后一条消息统一回复；群聊放行后：@ / 唤醒 / 引用与 `BUSY` 特判直接裁决，其他普通消息先过 §10.2 的概率/预算门闸，再进入防抖与五维读空气。
 - 被门禁拦截的消息写入**未读队列**；放行后读空气判 `IGNORE` 的视为已读，不入队。
 - 两处例外在任何门禁之前处理：① OneBot `notice` / `request` / `meta_event` 等非聊天伪事件（QQ 戳一戳、撤回等）直接跳过并关闭原生 LLM；② 以 `/` 开头的命令直接放行给 AstrBot 指令树。
 - 纯 `@` 无文字消息补占位文案后继续走流程，不当空消息丢弃。
@@ -518,7 +518,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 | :--- | :--- | :--- |
 | `schedule` | `roguelite_schedule_config` | 随机日程开关、心跳周期、微调配额/冷却、★L3 唤醒、GC 周期、紧急关键词、刷片分数线、连发窗口、冲击力表 |
 | `proactive` | `roguelite_schedule_config` | 闲逛搭话概率/冷却/日上限、人设话题占比、未读补回开关/冷却/TTL/容量、翻群/联想/防复读预算 |
-| `atmosphere` | `atmosphere_config` | 接管群聊、防抖秒数、概率门闸与每小时预算、读空气上下文轮数 |
+| `atmosphere` | `atmosphere_config` | 接管群聊、群聊 / 私聊防抖秒数、概率门闸与每小时预算、读空气上下文轮数 |
 | `memory` | `memory_and_context_config` | 分级记忆开关、滑窗/提炼/注入预算、单条记忆字数上限、T1 上限与 TTL、召回池与分层配额、去重/替代/强化/晋升阈值、RAG 三权重 |
 | `relationship` | `relationship_config` | L1→L2 自动晋升阈值、好感冷却/日上限/单次增益/减速门槛、群备注与曾用名上限 |
 | `surfing` | `surfing_config` | B站 Cookie、抖音解析接口、聊天视频链接自动看片、直发视频 / 分享附带封面、允许群聊分享、记入记忆最低评分、分享评分 / 冷却、抓取条数、HTTP 超时、热评数、看片兜底分、冲浪历史保留上限 |
