@@ -172,6 +172,10 @@ def make_plugin_config(**overrides):
             # v2.8.2: user ID lists removed from the general config (Pages owns tiers).
             "enable_auto_promotion_l2": True,
         },
+        "atmosphere_config": {
+            # Keep offline tests instant; production defaults live in config_manager.
+            "private_debounce_seconds": 0.0,
+        },
         "surfing_config": {},
         "model_and_tts_config": {},
     }
@@ -181,6 +185,7 @@ def make_plugin_config(**overrides):
         "memory_and_context_config",
         "roguelite_schedule_config",
         "relationship_config",
+        "atmosphere_config",
     ):
         patch = overrides.get(section)
         if isinstance(patch, dict):

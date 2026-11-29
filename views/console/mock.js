@@ -627,13 +627,14 @@
     },
     {
       id: "atmosphere",
-      title: "群聊读空气",
+      title: "读空气与防抖",
       icon: "wind",
-      description: "接管群聊自由接话、防抖等待与概率 / 频控门闸。",
+      description: "群聊读空气、群聊 / 私聊防抖窗口与概率 / 频控门闸。",
       group: "atmosphere_config",
       fields: [
         ["takeover_group_chat", "接管群聊回复", "bool", true],
-        ["debounce_seconds", "防抖等待", "float", 4.0, false, 0.5, 30, "秒"],
+        ["debounce_seconds", "群聊防抖等待", "float", 4.0, false, 0.5, 30, "秒"],
+        ["private_debounce_seconds", "私聊防抖等待", "float", 2.0, false, 0, 10, "秒"],
         ["reply_gate_enabled", "概率门闸", "bool", true],
         ["reply_gate_probability", "门闸通过概率", "int", 80, false, 0, 100, "%"],
         ["reply_gate_hourly_limit", "每小时判定上限", "int", 0, false, 0, 500, "条"],

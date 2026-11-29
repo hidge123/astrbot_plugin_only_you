@@ -250,16 +250,19 @@ def build_sections() -> tuple[ConfigSection, ...]:
 
     atmosphere = ConfigSection(
         id="atmosphere",
-        title="群聊读空气",
+        title="读空气与防抖",
         icon="wind",
-        description="接管群聊自由接话、防抖等待与概率 / 频控门闸。",
+        description="群聊读空气、群聊 / 私聊防抖窗口与概率 / 频控门闸。",
         storage_group="atmosphere_config",
         fields=(
             _f("takeover_group_chat", "接管群聊回复", "bool", True,
                "结合当前三态与五维读空气决定是否接话；关闭后仅在 @ / 唤醒 / 引用时回复。"),
-            _f("debounce_seconds", "防抖等待", "float", 4.0,
+            _f("debounce_seconds", "群聊防抖等待", "float", 4.0,
                "群聊消息后等待该时间再判断是否接话；等待期间有新消息则由新消息处理。",
                0.5, 30.0, "秒"),
+            _f("private_debounce_seconds", "私聊防抖等待", "float", 2.0,
+               "私聊连续发消息时等待该时间，再由最后一条统一触发回复；0 = 关闭。",
+               0.0, 10.0, "秒"),
             _f("reply_gate_enabled", "概率门闸", "bool", True,
                "在防抖与读空气决策前，先按概率筛掉一部分非 @ 普通群消息。"),
             _f("reply_gate_probability", "门闸通过概率", "int", 80,
