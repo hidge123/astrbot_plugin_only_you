@@ -117,8 +117,12 @@ class AtmosphereReader:
     BUSY fast paths and the debounce window: ordinary (non-@) group messages are
     sampled by ``reply_gate_probability`` and optionally capped by
     ``reply_gate_hourly_limit`` before any decision-model call happens. @ / wake /
-    quote messages, BUSY special cases and private chats return earlier and are
-    never affected by the gate.
+    quote messages, BUSY special cases and private chats are never affected by
+    the gate.
+
+    Private chats use a separate quiet-window debounce
+    (``private_debounce_seconds``) so a rapid multi-message turn is answered once
+    by its final message. Both debounces share ``_wait_for_quiet()``.
     """
 
     #: Rolling gate budget window (one hour, in seconds).
@@ -152,6 +156,15 @@ class AtmosphereReader:
             return max(0.0, float(self.cfg.get("debounce_seconds", 4.0)))
         except (TypeError, ValueError):
             return 4.0
+
+    @property
+    def private_debounce_seconds(self) -> float:
+        """Private-chat burst quiet window in seconds (default 2s; 0 disables)."""
+        try:
+            value = float(self.cfg.get("private_debounce_seconds", 2.0))
+        except (TypeError, ValueError):
+            return 2.0
+        return max(0.0, min(10.0, value))
 
     @property
     def atmosphere_transcript_turns(self) -> int:
@@ -336,6 +349,26 @@ class AtmosphereReader:
         )
         return reply_to, is_direct, buffered
 
+    async def _wait_for_quiet(self, umo: str, seconds: float) -> bool:
+        """Wait out a message burst and report whether this call still owns the turn.
+
+        Every call takes a monotonically increasing per-session sequence number;
+        after sleeping ``seconds`` the call owns the turn only when no newer
+        message has superseded it. Shared by the group debounce and the private
+        burst debounce so a rapid multi-message turn is answered once, by the
+        final message.
+        """
+        seq = self._latest_seq.get(umo, 0) + 1
+        self._latest_seq[umo] = seq
+        try:
+            wait_s = max(0.0, min(float(seconds), 30.0))
+        except (TypeError, ValueError):
+            wait_s = 0.0
+        if wait_s <= 0:
+            return True
+        await asyncio.sleep(wait_s)
+        return self._latest_seq.get(umo, 0) == seq
+
     async def evaluate_should_reply(
         self,
         event: Any,
@@ -346,7 +379,9 @@ class AtmosphereReader:
     ) -> bool:
         """
         Evaluate whether the bot should reply to `event` (assuming state gate already passed):
-        - In private chat: always reply (`True`) once state gate allows.
+        - In private chat: reply (`True`) once the state gate allows, after a
+          ``private_debounce_seconds`` quiet window so a burst of consecutive
+          messages is answered once by the final message (0 disables the wait).
         - In group chat:
           * If `takeover_group_chat` is False: follow native `is_direct_mention`.
           * If directly mentioned (`@` / quote / wake word) or sent by L3 Core User in IDLE: reply.
@@ -359,6 +394,16 @@ class AtmosphereReader:
           * In IDLE state: run small-LLM 5D atmosphere evaluation (`ATMOSPHERE_EVAL_PROMPT`).
         """
         if self.is_private_event(event):
+            umo = getattr(event, "unified_msg_origin", "") or "default_umo"
+            msg_str = (getattr(event, "message_str", "") or "").strip()
+            if not msg_str:
+                return True
+            if not await self._wait_for_quiet(umo, self.private_debounce_seconds):
+                logger.debug(
+                    "[OnlyYou] Private message superseded during debounce "
+                    f"(umo={umo})"
+                )
+                return False
             return True
 
         if not self.takeover_group_chat:
@@ -386,14 +431,9 @@ class AtmosphereReader:
             return False
 
         # Group debounce window for un-mentioned group messages
-        seq = self._latest_seq.get(umo, 0) + 1
-        self._latest_seq[umo] = seq
-        wait_s = min(self.debounce_seconds, 30.0)
-        if wait_s > 0:
-            await asyncio.sleep(wait_s)
-            if self._latest_seq.get(umo, 0) != seq:
-                # A newer message arrived in the group during the debounce window
-                return False
+        if not await self._wait_for_quiet(umo, self.debounce_seconds):
+            # A newer message arrived in the group during the debounce window
+            return False
 
         # Evaluate group atmosphere via the decision model
         transcript = self.session_buffer.get_window_transcript(

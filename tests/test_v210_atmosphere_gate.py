@@ -112,6 +112,7 @@ class GateTestBase(unittest.IsolatedAsyncioTestCase):
         atmosphere = {
             "takeover_group_chat": True,
             "debounce_seconds": 0.0,
+            "private_debounce_seconds": 0.0,
             "reply_gate_enabled": True,
             "reply_gate_probability": 100,
             "reply_gate_hourly_limit": 0,

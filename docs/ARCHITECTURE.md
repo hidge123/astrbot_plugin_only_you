@@ -442,15 +442,15 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 
 **聊天双向看片**（v2.14）：`on_llm_request` 在三态门禁 / 读空气确认本轮要回复后，用 `surfing/link_resolver.extract_video_targets` 从消息文本与 OneBot 卡片 / 小程序 payload 中识别 B 站 / 抖音链接（单条消息最多 1 个），调用 `inspect_shared_video`：本角色看过同一 `video_id` 时直接复用历史观后感（0 网络 / 0 LLM），否则拉详情 + 看片并落库；随后向 `system_prompt` 追加一条「刚看过」的看片记忆（标题 / 作者 / 画面笔记 / 弹幕 / 热评 / 第一人称感受）。为避免把「思考 / 计划」发给用户，该回合会在 `on_any_message` 阶段设置 `enable_streaming=false`，并在 `on_llm_response` 清理模型可能前置的英文 / 中文计划段。开关 `parse_user_shared_links`（默认开）。
 
-### 10.2 群聊读空气与概率/预算门闸（v2.10）
+### 10.2 群聊读空气、防抖与概率/预算门闸（v2.10）
 
 `AtmosphereReader.evaluate_should_reply()` 在主模型之前完成「要不要接话」的裁决，顺序固定：
 
-1. 私聊直接返回 `True`；`takeover_group_chat=false` 时只跟随原生 `@` / 唤醒标志。
+1. **私聊防抖**：状态门禁放行后等待 `private_debounce_seconds`（默认 2s，clamp 0~10，0 = 关闭）；等待期间同一私聊出现新消息，旧调用返回 `False`，由最后一条统一回复。前几条消息已写入滑窗，最终请求仍能看到整轮上下文。`takeover_group_chat=false` 时群聊只跟随原生 `@` / 唤醒标志。
 2. 空文本 `@` 按直接提及处理；`BUSY` 下只有「被直接提及」或「★L3」才继续。
 3. `IDLE` 下被直接提及（`@` / 唤醒 / 引用）快速放行，不经过门闸。
 4. **概率 / 预算门闸**（仅非 @ 普通群消息）：`reply_gate_enabled`（默认 `true`）关闭时直接通过；否则先按 `random.random()*100 < reply_gate_probability`（默认 `80`，clamp 0~100）抽样，再按 `reply_gate_hourly_limit`（默认 `0` = 不限）做同一 UMO 的滚动 1 小时上限。未通过则放弃本轮：**不推进防抖 seq、不调决策模型、不进入未读队列**，日志 `[OnlyYou] Reply gate dropped non-@ group message (...)`。
-5. **防抖窗口**：未被 @ 的群消息等待 `debounce_seconds`（默认 4s，最多 6s）；等待期间同群出现更新消息则让新消息处理本轮。
+5. **群聊防抖窗口**：未被 @ 的群消息等待 `debounce_seconds`（默认 4s，clamp 0~30s）；等待期间同群出现更新消息则旧调用放弃、让新消息处理本轮。私聊与群聊共用 `_wait_for_quiet()` 的「每会话递增 seq + 静默窗口」实现，互不影响。
 6. **五维读空气**：调 `decision` 角色输出 `REPLY` / `IGNORE`。`mode=chat` 时解析模型 JSON；`mode=judge` 时把同一上下文作为 `state` 发给 Decisions API 的 `choice` 问题，按 REPLY 概率与 `threshold` 裁决。判定失败时退回「提到角色名或冲浪偏好」启发式。
 
 门闸预算 `_gate_pass_ts` 为内存态，重启或 `clear_gate_budget()`（按 UMO / 平台）清空；平台解绑时同步清理。
