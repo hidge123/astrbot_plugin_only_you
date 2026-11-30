@@ -23,6 +23,10 @@
  *  memories/list 返回 `tier1_limit`；surfing/list_and_trigger 返回 surfing_enabled /
  *  surfing_sources / soul_id，并支持 POST `action="toggle_surfing"` / `"set_surfing_sources"`。关系页（T3）与会话 / 模型 / 记忆 / 冲浪页（T4）共用这些形状。
  *
+ * v2.15 同步：qzone/list_and_trigger 返回 posts / interactions / status（含 credentials /
+ *  gates / switches / counts），并支持 POST toggle_qzone / save_credentials / test_connection /
+ *  draft / publish / delete / check；「动态」页（#/moments）与设置页「空间动态」分组共用。
+ *
  * v2.9 同步（契约 §1 / §5.5）：**身份全局 + 关系按角色（Soul）隔离**。
  *  - `db.users` 只保存全局身份（global_uid / display_name / platform_ids，保留 legacy 关系列作无
  *    soul_id 旧视图的回退）；`db.userRelations[soul_id][global_uid]` 保存该角色的
@@ -3310,6 +3314,328 @@
     );
   }
 
+  /* ------------------------------------------------------------------ *
+   * v2.15 QQ 空间（动态页）Mock
+   * 说明：真实后端在 qzone/list_and_trigger 里完成鉴权 / 拟稿 / 发布 / 巡检，
+   *      这里只维护一份可变更的内存状态，保证页面在无后端时也能完整演示。
+   * ------------------------------------------------------------------ */
+  var QZONE_SOURCE_LABELS = {
+    BUSY_AFTERMATH: "忙完吐槽",
+    SURF_THOUGHT: "冲浪有感",
+    PERSONA_MOMENT: "日常碎碎念",
+    MEMORY_ECHO: "生活感悟",
+    MANUAL: "手动发布",
+    FRIEND_FEED: "好友说说"
+  };
+
+  function qzoneStamp(ts) {
+    var value = num(ts, 0);
+    if (!value) return "";
+    var d = new Date(value * 1000);
+    return (
+      pad2(d.getMonth() + 1) +
+      "-" +
+      pad2(d.getDate()) +
+      " " +
+      pad2(d.getHours()) +
+      ":" +
+      pad2(d.getMinutes())
+    );
+  }
+
+  function qzoneStateOf(soul) {
+    if (!db.qzoneState) db.qzoneState = {};
+    var key = soul ? soul.soul_id : "default_soul";
+    if (!db.qzoneState[key]) {
+      var now = nowSeconds();
+      db.qzoneState[key] = {
+        enabled: true,
+        manual_cookie: "",
+        manual_uin: "10001",
+        posts: [
+          {
+            tid: "qz_mock_1",
+            content: "花了小半天总算把线稿收尾了，手腕快断了",
+            source_type: "BUSY_AFTERMATH",
+            created_at: now - 7200,
+            comments: [
+              {
+                action_type: "REPLY_COMMENT",
+                target_name: "胡翔宇",
+                target_uin: "20002",
+                target_content: "快去休息",
+                bot_reply: "知道啦，正准备点奶茶",
+                created_at: now - 5400
+              },
+              {
+                action_type: "IGNORE_COMMENT",
+                target_name: "路人甲",
+                target_uin: "40004",
+                target_content: "666",
+                bot_reply: "",
+                created_at: now - 4800
+              }
+            ]
+          },
+          {
+            tid: "qz_mock_2",
+            content: "傍晚的风有点凉，楼下奶茶店又在排队",
+            source_type: "PERSONA_MOMENT",
+            created_at: now - 3600 * 5,
+            comments: []
+          }
+        ],
+        interactions: [
+          {
+            tid: "qz_friend_1",
+            action_type: "COMMENT_FEED",
+            target_uin: "20002",
+            target_name: "胡翔宇",
+            target_content: "数电逻辑图看到头秃",
+            post_content: "数电逻辑图看到头秃",
+            bot_reply: "考完请你吃炸鸡",
+            created_at: now - 1800
+          },
+          {
+            tid: "qz_friend_2",
+            action_type: "LIKE_FEED",
+            target_uin: "30003",
+            target_name: "阿泽",
+            target_content: "今天吃了火锅",
+            post_content: "今天吃了火锅",
+            bot_reply: "",
+            created_at: now - 9000
+          }
+        ]
+      };
+    }
+    return db.qzoneState[key];
+  }
+
+  function qzoneCredentialsOf(state) {
+    if (state.manual_cookie) {
+      return {
+        uin: state.manual_uin || "10001",
+        source: "manual",
+        ready: true,
+        cookie_present: true,
+        error: "",
+        message: "已获取空间凭证（QQ " + (state.manual_uin || "10001") + " · 手动备用 Cookie）",
+        ok: true
+      };
+    }
+    return {
+      uin: "10001",
+      source: "auto",
+      ready: true,
+      cookie_present: true,
+      error: "",
+      message: "已获取空间凭证（QQ 10001 · 协议端自动）",
+      ok: true
+    };
+  }
+
+  function qzonePostsOf(state) {
+    return state.posts.map(function (post) {
+      return {
+        tid: post.tid,
+        content: post.content,
+        source_type: post.source_type,
+        source_label: QZONE_SOURCE_LABELS[post.source_type] || post.source_type,
+        created_at: post.created_at,
+        created_at_text: qzoneStamp(post.created_at),
+        comments: (post.comments || []).map(function (floor) {
+          return {
+            action_type: floor.action_type,
+            target_name: floor.target_name,
+            target_uin: floor.target_uin,
+            target_content: floor.target_content,
+            bot_reply: floor.bot_reply,
+            created_at: floor.created_at,
+            created_at_text: qzoneStamp(floor.created_at)
+          };
+        })
+      };
+    });
+  }
+
+  function qzoneInteractionsOf(state) {
+    return state.interactions.map(function (item) {
+      return {
+        tid: item.tid,
+        action_type: item.action_type,
+        action_label: item.action_type === "COMMENT_FEED" ? "评论" : "点赞",
+        target_uin: item.target_uin,
+        target_name: item.target_name,
+        target_content: item.target_content,
+        post_content: item.post_content,
+        bot_reply: item.bot_reply,
+        created_at: item.created_at,
+        created_at_text: qzoneStamp(item.created_at)
+      };
+    });
+  }
+
+  function qzoneStatusOf(state, posts, interactions) {
+    var today = 0;
+    var dayStart = new Date();
+    dayStart.setHours(0, 0, 0, 0);
+    posts.forEach(function (post) {
+      if (post.created_at >= Math.floor(dayStart.getTime() / 1000)) today += 1;
+    });
+    return {
+      soul_id: "",
+      enabled: !!state.enabled,
+      credentials: qzoneCredentialsOf(state),
+      can_publish: today < 2,
+      publish_blocked_reason: today < 2 ? "" : "今日发说说已达上限（2/2）",
+      gates: {
+        posts_today: today,
+        daily_max: 2,
+        last_post_at: posts.length ? posts[0].created_at : 0,
+        cooldown_minutes: 360,
+        next_post_in_minutes: 0,
+        trigger_probability: 30
+      },
+      switches: {
+        auto_reply_comments: true,
+        auto_like_friends: true,
+        auto_comment_friends: true,
+        max_reply_rounds_per_user: 2,
+        roam_cooldown_minutes: 120,
+        daily_friend_comment_max: 3,
+        interact_min_tier: 2
+      },
+      counts: {
+        posts: posts.length,
+        interactions: interactions.length,
+        friend_comments_today: 1
+      }
+    };
+  }
+
+  function qzoneGet(payload) {
+    var soul = findSoul(String(payload.soul_id || "")) || defaultSoul() || activeSoul();
+    var state = qzoneStateOf(soul);
+    var posts = qzonePostsOf(state);
+    var interactions = qzoneInteractionsOf(state);
+    var status = qzoneStatusOf(state, posts, interactions);
+    status.soul_id = soul ? soul.soul_id : "";
+    return {
+      soul_id: soul ? soul.soul_id : "",
+      qzone_enabled: !!state.enabled,
+      status: status,
+      posts: posts,
+      interactions: interactions,
+      manual_cookie_saved: !!state.manual_cookie,
+      manual_uin: state.manual_uin || "",
+      source_types: [
+        { value: "BUSY_AFTERMATH", label: "忙完吐槽" },
+        { value: "SURF_THOUGHT", label: "冲浪有感" },
+        { value: "PERSONA_MOMENT", label: "日常碎碎念" },
+        { value: "MEMORY_ECHO", label: "生活感悟" }
+      ]
+    };
+  }
+
+  function qzonePost(body) {
+    var action = String(body.action || "status").toLowerCase();
+    var soul = findSoul(String(body.soul_id || "")) || defaultSoul() || activeSoul();
+    var state = qzoneStateOf(soul);
+    if (action === "toggle_qzone") {
+      state.enabled = body.enabled === undefined ? !state.enabled : !!body.enabled;
+      return {
+        soul_id: soul ? soul.soul_id : "",
+        qzone_enabled: state.enabled,
+        soul: soul ? toSoulDict(soul) : {}
+      };
+    }
+    if (action === "save_credentials") {
+      state.manual_cookie = String(body.cookie || "");
+      state.manual_uin = String(body.uin || "");
+      return {
+        soul_id: soul ? soul.soul_id : "",
+        credentials: qzoneCredentialsOf(state),
+        manual_cookie_saved: !!state.manual_cookie,
+        manual_uin: state.manual_uin
+      };
+    }
+    if (action === "test_connection") {
+      return { credentials: qzoneCredentialsOf(state) };
+    }
+    if (action === "draft") {
+      var source = String(body.source || "PERSONA_MOMENT");
+      var drafts = {
+        BUSY_AFTERMATH: "总算把线稿收尾了，手腕快断了，先去点杯奶茶奖励自己。",
+        SURF_THOUGHT: "刚刷到一个猫猫尝雪的视频，笑到差点把水喷出来。",
+        PERSONA_MOMENT: "傍晚的风有点凉，楼下奶茶店又在排队。",
+        MEMORY_ECHO: "有些旧事突然想起来，还是会忍不住笑一下。"
+      };
+      return {
+        source_type: QZONE_SOURCE_LABELS[source] ? source : "PERSONA_MOMENT",
+        source_label: QZONE_SOURCE_LABELS[source] || "日常碎碎念",
+        content: drafts[source] || drafts.PERSONA_MOMENT,
+        chars: (drafts[source] || drafts.PERSONA_MOMENT).length,
+        fallback: false
+      };
+    }
+    if (action === "publish") {
+      var content = String(body.content || "").trim();
+      if (!content) throw new Error("说说正文不能为空");
+      var tid = "qz_mock_" + Date.now();
+      state.posts.unshift({
+        tid: tid,
+        content: content,
+        source_type: String(body.source_type || "MANUAL"),
+        created_at: nowSeconds(),
+        comments: []
+      });
+      var posts = qzonePostsOf(state);
+      var interactions = qzoneInteractionsOf(state);
+      var status = qzoneStatusOf(state, posts, interactions);
+      status.soul_id = soul ? soul.soul_id : "";
+      return { tid: tid, content: content, posts: posts, status: status };
+    }
+    if (action === "delete") {
+      var targetTid = String(body.tid || "");
+      state.posts = state.posts.filter(function (post) {
+        return post.tid !== targetTid;
+      });
+      state.interactions = state.interactions.filter(function (item) {
+        return item.tid !== targetTid;
+      });
+      return { tid: targetTid, remote_deleted: true, posts: qzonePostsOf(state) };
+    }
+    if (action === "check") {
+      var now = nowSeconds();
+      state.posts.forEach(function (post) {
+        if (post.tid === "qz_mock_1") {
+          post.comments = (post.comments || []).concat([
+            {
+              action_type: "REPLY_COMMENT",
+              target_name: "阿泽",
+              target_uin: "30003",
+              target_content: "手腕要紧，早点睡",
+              bot_reply: "收到，今天不熬夜了",
+              created_at: now
+            }
+          ]);
+        }
+      });
+      var checkPosts = qzonePostsOf(state);
+      var checkInteractions = qzoneInteractionsOf(state);
+      var checkStatus = qzoneStatusOf(state, checkPosts, checkInteractions);
+      checkStatus.soul_id = soul ? soul.soul_id : "";
+      return {
+        stats: { ok: true, replied: 1, ignored: 0, liked: 1, commented: 0 },
+        posts: checkPosts,
+        interactions: checkInteractions,
+        status: checkStatus
+      };
+    }
+    throw new Error("未知的 qzone 操作：" + action);
+  }
+
   function surfingGet(payload) {
     var soul = findSoul(String(payload.soul_id || "")) || defaultSoul() || activeSoul();
     ensureSoulV28Fields(soul);
@@ -3466,6 +3792,8 @@
         return mutateMemory(payload);
       case "surfing/list_and_trigger":
         return method === "GET" ? surfingGet(payload) : surfingPost(payload);
+      case "qzone/list_and_trigger":
+        return method === "GET" ? qzoneGet(payload) : qzonePost(payload);
 
       /* ---- 10 条新路由 ---- */
       case "dashboard/overview":

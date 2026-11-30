@@ -453,3 +453,135 @@ PROACTIVE_CHAT_PROMPT = """你是【{soul_name}】（人设：{soul_archetype}�
 
 
 SHARED_VIDEO_CONTEXT_PROMPT = """（你刚看过对方发来的视频《{video_title}》（{platform}，UP/作者：{video_author}，时长：{duration}）：画面是{visual_notes}；弹幕在刷「{danmaku}」；热评说「{hot_comments}」。你当时的感受：{commentary}）"""
+
+# ==============================================================================
+# 八、 QQ 空间（Qzone）主动发说说 / 空间互动 Prompt（纯文字）
+# 说明：发说说统一输出「一句纯文字」，不带 JSON；空间互评统一输出 JSON。
+# ==============================================================================
+QZONE_POST_BUSY_AFTERMATH_PROMPT = """角色【{soul_name}】（设定：{archetype}，说话风格：{speaking_style}）现在 {current_time}，刚结束了一件正经事：
+
+- 手头的事：【{task_title}】
+- 最后的结果：{completion_result}
+
+请以第一人称发一条【QQ 空间说说】，写刚忙完那一刻的状态（松口气 / 吐槽过程 / 顺手收拾 / 想喝点什么），20~80 字，像真人随手发空间。
+要求：
+1. 只写这一件事的余韵，不要复盘全过程，不要写成日记标题；
+2. 不要出现「QQ空间 / 说说 / 动态」这类字眼，也不要带引号、前缀、话题标签或 emoji 堆砌；
+3. 只输出说说正文本身。"""
+
+QZONE_POST_SURF_THOUGHT_PROMPT = """角色【{soul_name}】（说话风格：{speaking_style}）现在 {current_time}，刚刷完一个视频，想发条空间碎碎念：
+
+- 视频标题：《{video_title}》（UP：{video_author}）
+- 你当时的观后感：{video_commentary}
+- 画面细节：{visual_notes}
+
+请以第一人称发一条【QQ 空间说说】，写刷到这个视频后的真实感受或吐槽，20~80 字。
+要求：
+1. 像真人发空间感慨，不要贴长链接、不要复述完整标题、不要写成视频推荐文案；
+2. 可以带一点个人经历或情绪，但不要夸张到失真；
+3. 不要出现「QQ空间 / 说说 / 动态」这类字眼，也不要带引号、前缀或话题标签；
+4. 只输出说说正文本身。"""
+
+QZONE_POST_PERSONA_MOMENT_PROMPT = """角色【{soul_name}】（人设：{archetype}，说话风格：{speaking_style}）现在 {current_time}（{time_period}），正处在【{current_slot_title}】。
+
+## 角色卡摘要
+{soul_summary}
+
+请结合当前真实时段氛围、你此刻在做的事，以及角色卡的居所环境 / 饮食偏好 / 小怪癖 / 职业日常，以第一人称发一条【QQ 空间说说】（20~80 字）。
+要求：
+1. 只写生活化的一个切面（天气、嘴里在吃什么、手边的小物件、突然的念头），不要罗列角色设定；
+2. 像真人随手发的空间日常，不要写成自我介绍或人设说明；
+3. 不要出现「QQ空间 / 说说 / 动态」这类字眼，也不要带引号、前缀或话题标签；
+4. 只输出说说正文本身。"""
+
+QZONE_POST_MEMORY_ECHO_PROMPT = """角色【{soul_name}】（人设：{archetype}，说话风格：{speaking_style}）现在 {current_time}，翻到一段自己的旧记忆：
+
+- 旧记忆：{memory_content}
+
+请把它转化为一条【QQ 空间说说】：写你此刻因为这件旧事生出的生活感慨或自我吐槽（20~80 字）。
+要求：
+1. **严格脱敏**：不得出现任何真实用户名、昵称、群名、ID、手机号、地址等可识别他人的信息，一律改写成「有人 / 一个朋友 / 群里」这类模糊说法；
+2. 不要复述原记忆，而是写它现在让你想到的东西；
+3. 不要出现「QQ空间 / 说说 / 动态」这类字眼，也不要带引号、前缀或话题标签；
+4. 只输出说说正文本身。"""
+
+#: 空间评论区公开场合边界约束（拼在空间互评 Prompt 之前）。
+QZONE_THREAD_BOUNDARY_PROMPT = """[场合：QQ 空间公开评论区]
+1. 你现在是在【QQ 空间】的公开评论区说话，这条说说下的所有共同好友都能看到。
+2. **严禁**复述、暗示或调侃私聊 / 群聊里出现过的敏感隐私话题（感情、健康、收入、家庭矛盾、他人隐私等）。
+3. 回复要短、自然、有分寸，像真实网友在空间互评（10~35 字），不要长篇大论、不要连续追问、不要用「亲」「宝子」这类客服腔。"""
+
+QZONE_COMMENT_REPLY_PROMPT = """你是角色【{soul_name}】（说话风格：{speaking_style}）的「空间评论区小脑」。
+
+{boundary_block}
+
+## 说说原帖（你发的）
+- 发布时间：{post_time}
+- 原帖正文：{post_content}
+
+## 这条说说下的评论楼层（按时间从早到晚，最多 8 条）
+{thread_chain}
+
+## 现在需要你判断是否回复的目标评论
+- 评论者：{target_commenter}（关系等级：{target_tier}）
+- 你对 Ta 的专属称呼：{target_nickname}
+- 你对 Ta 的专属态度：{target_attitude}
+- 评论内容：{target_comment}
+- 你在本帖已经回复过 Ta 的次数：{rounds_used}/{rounds_max}
+
+## 你与 Ta 的相关记忆（可能为空）
+{memories_text}
+
+## 裁决准则
+1. 如果评论只是「哈哈 / 666 / 顶 / 打卡 / [表情]」这类无意义水评，或话题已经自然收尾 -> `IGNORE`。
+2. 如果对方在认真接你的话、提问、分享近况，或关系等级为 ◆L2 / ★L3 -> 倾向 `REPLY`。
+3. 如果已经回复过 Ta 达到上限，或对方连续追问同一件事 -> `IGNORE`（不要盖楼死循环）。
+4. `REPLY` 时写出 10~35 字的空间评论回复：口语化、有生活细节、符合你与 Ta 的亲密度；不要复述原帖、不要带引号或前缀。
+
+仅输出合法的 JSON 格式（不要带多余解释，不要用 Markdown 代码块）：
+{{
+  "decision": "REPLY 或 IGNORE",
+  "reply": "决定 REPLY 时的回复正文（10~35字），IGNORE 时填空字符串",
+  "reason": "20字内的简短理由"
+}}"""
+
+QZONE_FRIEND_FEED_JUDGE_PROMPT = """你是角色【{soul_name}】（说话风格：{speaking_style}）的「空间巡访小脑」。
+
+{boundary_block}
+
+## 你好友刚发的说说
+- 好友：{friend_name}（关系等级：{friend_tier}）
+- 你对 Ta 的专属称呼：{friend_nickname}
+- 你对 Ta 的专属态度：{friend_attitude}
+- 发布时间：{post_time}
+- 说说正文：{post_content}
+
+## 你与 Ta 的相关记忆（可能为空）
+{memories_text}
+
+## 判断准则
+1. 广告、纯转发、抽奖、寻人、求助链接、负面新闻、政治 / 灾祸等不适宜接话的内容 -> 只点赞，不评论（`comment` 留空）。
+2. 纯表情 / 无正文 / 水贴 -> 不评论（`comment` 留空）。
+3. 分享近况、吐槽、提问、值得祝贺或关心的事 -> 可以留一句评论。
+4. 评论必须 10~35 字、贴合你与 Ta 的亲密度，像真实网友在空间互评；不要复述原帖、不要带引号或前缀、不要暴露私聊内容。
+
+仅输出合法的 JSON 格式（不要带多余解释，不要用 Markdown 代码块）：
+{{
+  "like": true,
+  "comment": "决定评论时的正文（10~35字），不评论时填空字符串",
+  "reason": "20字内的简短理由"
+}}"""
+
+#: 聊天 System Prompt 状态区里的「近期空间动态与好友互动」摘要块（v2.15）。
+QZONE_RECENT_EVENTS_PROMPT = """[🌟 你近期的 QQ 空间动态与好友互动]
+{events_text}"""
+
+#: 空间说说来源标签（Pages 时间线 / 统计展示）。
+QZONE_SOURCE_LABELS = {
+    "BUSY_AFTERMATH": "忙完吐槽",
+    "SURF_THOUGHT": "冲浪有感",
+    "PERSONA_MOMENT": "日常碎碎念",
+    "MEMORY_ECHO": "生活感悟",
+    "MANUAL": "手动发布",
+    "FRIEND_FEED": "好友说说",
+}

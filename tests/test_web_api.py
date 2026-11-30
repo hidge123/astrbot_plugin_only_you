@@ -5,7 +5,7 @@ RogueliteDeckEngine / MemoryManager / UserRelationManager / CyberSurfingPipeline
 assembled against a temporary SQLite database, plus ``set_mock_request`` so the
 handlers can be awaited without FastAPI/AstrBot request context.
 
-Covers: the **34** registered routes (v2.8 added the four ``sessions/*`` bot-instance
+Covers: the **35** registered routes (v2.8 added the four ``sessions/*`` bot-instance
 binding routes, contract §6.1), the ``{status, message, data}`` envelope, the new
 ``dashboard/overview`` / ``card/*`` / ``models/*`` / ``sessions/*`` routes and the
 legacy routes (``souls/detail``, ``cards/list``, ``users/list``,
@@ -121,11 +121,11 @@ class WebApiTestBase(DatabaseAsyncTestCase):
 
 
 class TestRouteRegistration(WebApiTestBase):
-    async def test_registers_34_routes(self):
+    async def test_registers_35_routes(self):
         self.plugin.context.registered_routes.clear()
         self.api.register_routes()
         routes = self.plugin.context.registered_routes
-        assert len(routes) == 34
+        assert len(routes) == 35
         paths = [item["route"] for item in routes]
         assert len(paths) == len(set(paths))
         for path in paths:

@@ -70,7 +70,7 @@ OnlyYou/
 ├── requirements.txt
 ├── main.py                      # 插件入口：钩子、门禁、心跳、未读、指令树、生命周期
 ├── core/
-│   ├── config_manager.py         # 运行配置中心：6 大分组 / 默认值 / 钳制 / 旧配置迁移 / 原地热更新
+│   ├── config_manager.py         # 运行配置中心：7 大分组 / 默认值 / 钳制 / 旧配置迁移 / 原地热更新
 │   ├── state_machine.py         # BotState / ActionType / UserTier / StateController 门禁矩阵
 │   ├── roguelite_deck.py        # 24h 时间轴：卡片、SlotInstance、作息曲线、拼接与重排
 │   ├── schedule_mutator.py      # 三重门禁微调、Impact 计算、BUSY 切分 / SLEEP 唤醒 / IDLE 加钟
@@ -84,16 +84,19 @@ OnlyYou/
 │   ├── provider_factory.py      # 唯一触碰 AstrBot Provider 内部结构的封装
 │   ├── platform_bridge.py       # 唤醒决策、平台实例枚举、分段回复、主动消息 / 语音
 │   ├── runtime_state.py         # runtime_state_v1 快照（去重 / 冷却 / ★L3 目标）
-│   ├── web_api.py               # 34 条 Plugin Pages 后端路由
+│   ├── web_api.py               # 35 条 Plugin Pages 后端路由
 │   └── atmosphere_reader.py     # 群聊 / 私聊防抖、引用/@ 解线团、五维读空气、概率与每小时预算门闸
-├── views/console/               # 9 页控制台（无构建 classic script）
+├── views/console/               # 10 页控制台（无构建 classic script）
+├── qzone/
+│   ├── client.py                # QQ 空间协议客户端：协议端 Cookie / 手动兜底、g_tk、发删说说、评论、点赞、动态流
+│   └── pipeline.py              # 空间流水线：4 类说说、自己说说评论巡检、好友空间巡访、三层上下文桥接
 ├── surfing/
 │   ├── pipeline.py              # 冲浪流水线（仅 IDLE）
 │   ├── video_vision.py          # 多模态看片评分（role=vision）
 │   └── adapters/                # bilibili.py / douyin.py / base.py
-├── storage/db.py                # aiosqlite（stdlib sqlite3 自动回退）持久化
+├── storage/db.py                # aiosqlite（stdlib sqlite3 自动回退）持久化（含 qzone_posts / qzone_interactions）
 ├── prompts/templates.py         # 全部 Prompt 模板
-├── tests/                       # 812 条离线 unittest（零网络）
+├── tests/                       # 1012 条离线 unittest（零网络）
 └── docs/                        # ARCHITECTURE.md / UPGRADE.md
 ```
 
@@ -491,8 +494,27 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 | `tier [uid] [1\|2\|3]` | 查看或设置用户等级 |
 | `memory [list\|add\|extract\|gc]` | 记忆列表 / 手动写入 / 立即提炼 / 触发 GC |
 | `surf` | 在 `IDLE` 下立即触发一次冲浪 |
+| `qzone [status\|post\|check]` | QQ 空间连接状态 / 立即发一条说说 / 立即巡检评论与好友动态 |
 | `unread [list\|flush\|clear]` | 未读队列查看 / 立即补回 / 清空 |
 | `help` | 完整指令列表（未知子指令也回退到此处） |
+
+### 10.6 QQ 空间动态与互动（v2.15）
+
+**三层上下文架构**（空间是围绕单条说说 `tid` 的树状半公开评论区，不能塞进聊天滑窗）：
+
+1. **单帖线程上下文（`PostThreadContext`）**：回复自己说说下的评论 / 评论好友说说时**不读聊天滑窗**，而是独立组装「公开评论区边界约束 + 原帖锚点（作者 / 时间 / 正文）+ 本帖评论楼层链（最多 8 条，`▶` 标注待回复目标）+ 评论者 `UserProfile`（等级 / 专属称呼 / 专属态度）+ 最多 2 条该用户相关记忆（`min_recall_score` 门槛）」。
+2. **空间 → 聊天的单向短期印象桥接**：`SessionBuffer._recent_qzone_events`（按 `soul_id` 隔离，最多 5 条、TTL 24h）保存一行紧凑摘要；`ContextBudgetManager` 在 `IDLE` 状态区紧随「刚刷完的视频」注入 `[🌟 你近期的 QQ 空间动态与好友互动]`，**不伪造 `user/assistant` 轮次**。
+3. **长期记忆沉淀与好感联动**：Bot 自己的说说写 `T1`（`importance=3`，48h 自然淡忘）；好友高信息量说说 / 深度互评写该用户关联的 `T1`（`importance=4`）；有效互动按 `+0.3` 结算好感（同一冷却与每日上限）。
+
+**四类纯文字灵感源**（`qzone/pipeline.py`）：`BUSY_AFTERMATH`（今日已结算繁忙成果）/ `SURF_THOUGHT`（`surfing_history.score >= 85`）/ `PERSONA_MOMENT`（时段氛围 + 角色卡生活细节）/ `MEMORY_ECHO`（近期 T2 记忆，严格脱敏）。自动选源时同一天同一来源不重复（`qzone_posts.source_type` 落库判定），模型不可用时使用确定性兜底文案。
+
+**发说说三重门闸**：每日上限 `qzone_post_daily_max`（2）+ 冷却 `qzone_post_cooldown_minutes`（360）+ 触发概率 `qzone_post_trigger_probability`（30%），仅在 `BotState.IDLE` 心跳触发；Pages / 指令的手动发布走 `force=True` 跳过门闸。
+
+**防评论区盖楼死循环**：① `qzone_interactions.comment_id` 持久化幂等去重（重启后也不重复回复同一条评论）；② 单帖单用户往返轮数 `qzone_max_reply_rounds_per_user`（默认 2），达到上限后新评论直接记 `IGNORE_COMMENT`；③ 读空气裁决 `IGNORE` 也落库消费，不会每次心跳反复评估。
+
+**巡访 ★L3 / ◆L2 好友**：独立冷却 `qzone_roam_cooldown_minutes`（120）+ 每日评论上限 `qzone_daily_friend_comment_max`（3）；只处理最近 **12 小时**、`tier >= qzone_interact_min_tier`（默认 2）且 `proactive_enabled=true` 的好友新说说；默认点赞，模型判断适合接话才留评论（广告 / 纯转发只赞不评）。好友 `uin` 通过 `platform_ids` 的 `platform:native_uid` 反查。
+
+**鉴权**：优先通过角色绑定的 `aiocqhttp` 实例 `get_login_info` + `get_cookies` 取实时 Cookie；按 `qzone.qq.com` → `user.qzone.qq.com` → `qq.com` → 全局的顺序分别取值并**合并**（NapCat 常把 `p_skey`/`skey` 放在 `qq.com` 罐里，而 `qzonetoken` 在 `qzone.qq.com`），先出现的非空键胜出；协议端不支持时回退 `settings.qzone_cookie` / `settings.qzone_uin`。状态接口只暴露 `uin` / `ready` / `cookie_present` / `gtk_present` / `has_skey` / `has_p_skey` 等布尔诊断，**绝不返回 Cookie 值**。`g_tk` 由 `p_skey`（缺省 `skey`）按 `hash=5381; hash += (hash<<5)+ord(c); hash & 0x7fffffff` 计算。所有协议方法超时 + 异常降级（返回 `None` / `False` / 空列表），绝不抛出。
 
 ---
 
@@ -502,13 +524,13 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 
 | 层 | 存放位置 | 内容 |
 | :--- | :--- | :--- |
-| 运行配置（Pages「设置」） | SQLite `plugin_settings["runtime_config"]` | 6 大分组的全部运行参数；保存后原地热更新（心跳唤醒 / 模块 `reload_config`），AstrBot 原生配置面板已退场 |
+| 运行配置（Pages「设置」） | SQLite `plugin_settings["runtime_config"]` | 7 大分组的全部运行参数；保存后原地热更新（心跳唤醒 / 模块 `reload_config`），AstrBot 原生配置面板已退场 |
 | 插件自治设置 | SQLite `plugin_settings` | `default_soul_id`、迁移 flag、`runtime_state_v1`、`group_profiles`、旧全局 `model_config` |
-| 角色配置 | `souls/<soul_id>.json` | 角色卡、行动卡池、多角色模型（含 Embedding / Rerank）、平台绑定、冲浪开关与视频源 |
+| 角色配置 | `souls/<soul_id>.json` | 角色卡、行动卡池、多角色模型（含 Embedding / Rerank）、平台绑定、冲浪开关与视频源、QQ 空间开关与备用 Cookie |
 
 配置项**不得**跨层重复：用户等级/名单、角色冲浪开关、后台视频源、模型配置都不在普通配置里。
 
-### 11.2 `runtime_config` 六大分组
+### 11.2 `runtime_config` 七大分组
 
 配置 Schema 定义在 `core/config_manager.py`（`ConfigSection` / `ConfigField`），Pages「设置」页按
 「常规配置（默认展开）+ 高级参数（默认折叠）」两层渲染。存储分组沿用原 `plugin_config` 嵌套结构，
@@ -522,6 +544,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 | `memory` | `memory_and_context_config` | 分级记忆开关、滑窗/提炼/注入预算、单条记忆字数上限、T1 上限与 TTL、召回池与分层配额、去重/替代/强化/晋升阈值、RAG 三权重 |
 | `relationship` | `relationship_config` | L1→L2 自动晋升阈值、好感冷却/日上限/单次增益/减速门槛、群备注与曾用名上限 |
 | `surfing` | `surfing_config` | B站 Cookie、抖音解析接口、聊天视频链接自动看片、直发视频 / 分享附带封面、允许群聊分享、记入记忆最低评分、分享评分 / 冷却、抓取条数、HTTP 超时、热评数、看片兜底分、冲浪历史保留上限 |
+| `qzone` | `qzone_config` | 发说说冷却 / 每日上限 / 触发概率、自动回复评论、自动点赞 / 评论好友、单帖往返上限、巡访冷却、每日评论好友上限、互动最低关系等级 |
 
 **热更新契约**：`settings/save` 先在 Schema 层做类型归一化与范围钳制，写入 SQLite 后
 **原地**更新共享配置字典（保持 dict / 分组对象同一引用），再依次调用各模块可选的
@@ -544,6 +567,8 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 | `umo_soul_bindings` | `umo` | 旧版单会话绑定（仅兼容） |
 | `plugin_settings` | `key` | JSON KV：自治设置 / flag / 运行态 |
 | `surfing_history` | `id` | 已刷视频卡片墙（v3.2.0 增 `snapshots_json` / `danmaku_json` / `matched_preference` / `play_count` / `like_count` / `duration_sec`，旧库幂等 ALTER 补齐） |
+| `qzone_posts` | `id` | QQ 空间说说（`soul_id` / `tid` / `author_uin` / `is_own` / `source_type` / `content` / `created_at`） |
+| `qzone_interactions` | `id` | 空间评论与点赞幂等记录（`action_type` = `REPLY_COMMENT` / `COMMENT_FEED` / `LIKE_FEED` / `IGNORE_COMMENT`；`comment_id` 唯一去重真源） |
 
 ### 11.4 `plugin_settings` 关键键
 
@@ -551,7 +576,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 
 ---
 
-## 十二、 Web API（34 条）
+## 十二、 Web API（35 条）
 
 - 挂载：`context.register_web_api`，实际路径 **`/api/plug/astrbot_plugin_only_you/<route>`**，与 Dashboard 同端口、同 JWT 体系。
 - 信封：成功 `{status:"ok", message, data}`；失败 `{status:"error", message, data:{code}}`。
@@ -563,7 +588,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 | 日程与卡片（6） | `schedule/reroll`、`schedule/force_state`、`cards/list`、`cards/save`、`cards/delete`、`cards/ai_generate` |
 | 角色卡（4） | `card/schema`、`card/save`、`card/ai_generate`、`card/preview_prompt` |
 | 关系与记忆（4） | `users/list`、`users/update`、`memories/list`、`memories/mutate` |
-| 冲浪与概览（2） | `surfing/list_and_trigger`、`dashboard/overview` |
+| 冲浪 / 空间 / 概览（3） | `surfing/list_and_trigger`、`qzone/list_and_trigger`、`dashboard/overview` |
 | 模型（4） | `models/sources`、`models/list`、`models/config`、`models/test` |
 | 机器人接口（5） | `sessions/default_soul`、`sessions/platforms`、`sessions/bind_platform`、`sessions/unbind_platform`、`sessions/clear_memory` |
 
@@ -571,15 +596,17 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 
 `souls/import_persona` 支持两种导入模式（`mode`）：`new`（默认）新建一个 Soul；`regenerate` 只重写 `target_soul_id` 对应角色的**角色卡**，该 Soul 的 `model_config`、`bound_platforms`、`settings`、行动卡池与今日时间轴保持不变，未随本次导入上传头像时保留原头像。`regenerate` 模式下 `auto_generate_cards` 默认 `false`，只有显式传 `true` 才重抽卡池并重排今日时间轴；AI 整卡生成失败时返回错误并保留原角色卡，不会静默退回基础卡。两种模式下 `target_soul_id` 已存在时都会保留该 Soul 的 `model_config` / `bound_platforms` / `settings`，只替换角色卡（以及显式要求重抽时的行动卡池）。
 
-控制台 `views/console/` 为无构建 classic script：`index.html` + `style.css` + `app.js`（bridge / hash 路由 / `isDirty` 守卫）+ `icons.js` + `charts.js` + 8 个 `page-*.js` + `mock.js`（`?mock=1` 离线预览）。页面为概览、日程、角色卡、关系与群聊、记忆、冲浪、模型、机器人接口。
+控制台 `views/console/` 为无构建 classic script：`index.html` + `style.css` + `app.js`（bridge / hash 路由 / `isDirty` 守卫）+ `icons.js` + `charts.js` + 10 个 `page-*.js` + `mock.js`（`?mock=1` 离线预览）。页面为概览、日程、角色卡、关系与群聊、记忆、冲浪、动态、模型、机器人接口、设置。
+
+`qzone/list_and_trigger`（GET/POST）承载 Pages「动态」页：GET 返回 `{posts, interactions, status:{enabled, credentials, can_publish, publish_blocked_reason, gates, switches, counts}, qzone_enabled, manual_cookie_saved, manual_uin, source_types}`；POST `action` 支持 `toggle_qzone` / `save_credentials` / `test_connection` / `draft` / `publish` / `delete` / `check`（`check` 只巡检互动，不触发发说说）。
 
 ---
 
 ## 十三、 测试与验证
 
 ```bash
-python3 -m unittest discover -s tests -v      # 812 条，全部离线、零网络
-python3 -m compileall -q core storage surfing prompts main.py
+python3 -m unittest discover -s tests -v      # 1012 条，全部离线、零网络
+python3 -m compileall -q core storage surfing qzone prompts main.py
 node --check views/console/*.js
 ```
 
@@ -595,10 +622,11 @@ node --check views/console/*.js
 | `test_v212_identity_relation.py` | 曾用名 / 规范称呼、孤儿记忆归并、合并用户、好感冷却 / 上限 / 减速 / AND 晋升、身份归一 Prompt |
 | `test_v212_proactive.py` | 冷却 / 概率 / 每日上限、PERSONA_TOPIC 与繁忙成果单次消费、MEMORY_MUSE 不回退全量列表、最近 5 条反反复读、运行态新键、提炼单批重试 |
 | `test_v212_api.py` | `models/sources` 的 RAG 提供商、`models/config` 六角色读写与状态、`models/test`、记忆分类 / 归档 / 过滤统计 |
-| `test_web_api.py` / `test_v26_api.py` | 34 路由信封与 payload |
+| `test_v215_qzone.py` | 空间 `g_tk` / Cookie 自动与手动兜底、协议方法解析与降级、四类说说与门闸、单帖线程上下文、往返上限与评论幂等、好友关系门禁、空间→聊天桥接、Web API 全链路 |
+| `test_web_api.py` / `test_v26_api.py` | 35 路由信封与 payload |
 | `test_js_syntax.py` | 控制台脚本语法与 `index.html` 清单 |
 
-改动以下契约时必须同步测试：时间轴不变量、`ActionType` 固定护甲、`settle_busy_block` 单次结算、未读定义、Soul JSON 真源与 revision 裁决、记忆时间 / 事件时间锚点、记忆分类与去重 / Supersede、召回门槛与 T3 晋升门闸、身份归一与好感曲线、主动对话节奏与反反复读、读空气概率/预算门闸、主动回复开关、配置文件热更新与 34 条路由形状。
+改动以下契约时必须同步测试：时间轴不变量、`ActionType` 固定护甲、`settle_busy_block` 单次结算、未读定义、Soul JSON 真源与 revision 裁决、记忆时间 / 事件时间锚点、记忆分类与去重 / Supersede、召回门槛与 T3 晋升门闸、身份归一与好感曲线、主动对话节奏与反反复读、读空气概率/预算门闸、主动回复开关、配置文件热更新与 35 条路由形状、空间评论幂等与单帖往返上限、空间→聊天摘要槽的 TTL / 容量。
 
 ---
 
@@ -612,3 +640,5 @@ node --check views/console/*.js
 6. **旧版日程不做格式兼容**：不符合 24h 不变量的历史日程会被重抽；无 `action_type` 的旧行动卡会被丢弃并记 warning。
 7. **主动开关只控主动**：`proactive_enabled=false` 不改变被动回复、@ / 引用、读空气接话与指令权限。
 8. **单机单进程**：`souls/*.json` 与 SQLite 均按单进程写入设计，多实例共享数据目录不在支持范围内。
+9. **空间协议为非官方接口**：QQ 空间没有开放 API，`qzone/client.py` 走 Web 端 Cookie + `g_tk` 的非官方协议；接口变更 / 风控拦截时只降级（返回失败并提示在 Pages 检查凭证），不保证长期可用，也不做验证码 / 滑块处理。
+10. **空间摘要槽不持久化**：`SessionBuffer._recent_qzone_events` 是内存态（重启清空，与未读队列一致）；说说的持久化真源是 `qzone_posts` / `qzone_interactions`。

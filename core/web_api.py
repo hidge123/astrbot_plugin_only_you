@@ -20,6 +20,18 @@ from .soul_manager import (
 from .state_machine import ACTION_TYPE_DEFINITIONS, ActionType, BotState, UserTier
 
 try:
+    from ..prompts.templates import QZONE_SOURCE_LABELS
+    from ..qzone.pipeline import QZONE_SOURCE_TYPES
+except ImportError:  # pragma: no cover - partial install / offline import order
+    QZONE_SOURCE_LABELS = {}
+    QZONE_SOURCE_TYPES = (
+        "BUSY_AFTERMATH",
+        "SURF_THOUGHT",
+        "PERSONA_MOMENT",
+        "MEMORY_ECHO",
+    )
+
+try:
     from astrbot.api import logger
 except ImportError:
     import logging
@@ -514,6 +526,12 @@ class OnlyYouWebAPI:
                 self.api_surfing_list_and_trigger,
                 ["GET", "POST"],
                 "OnlyYou: 查看已刷视频卡片墙，或手动触发B站/抖音冲浪与分享",
+            ),
+            (
+                f"{API_PREFIX}/qzone/list_and_trigger",
+                self.api_qzone_list_and_trigger,
+                ["GET", "POST"],
+                "OnlyYou: QQ 空间动态（连接状态/开关/备用Cookie/AI拟稿/发说说/删除/巡检互动）",
             ),
             # ------------------------------------------------------------------
             # New Plugin Pages routes (2026 revamp): overview / character card /
@@ -3243,6 +3261,187 @@ class OnlyYouWebAPI:
         except Exception as e:
             logger.warning(f"[OnlyYou] api_surfing_list_and_trigger error: {e}")
             return err_response(f"冲浪操作失败: {e}")
+
+    # ==========================================================================
+    # 5b. QQ Zone moments (`qzone/list_and_trigger`, v2.15)
+    # ==========================================================================
+    @staticmethod
+    def _soul_qzone_enabled(soul: Any) -> bool:
+        """Effective per-Soul ``settings.qzone_enabled`` switch (default False)."""
+        settings = getattr(soul, "settings", None)
+        if isinstance(settings, dict) and "qzone_enabled" in settings:
+            return _as_bool(settings.get("qzone_enabled"), default=False)
+        return False
+
+    async def _save_soul_setting(self, soul: Any, key: str, value: Any) -> Any:
+        """Persist one Soul setting through ``SoulManager.set_soul_setting``."""
+        setter = getattr(self.plugin.soul_manager, "set_soul_setting", None)
+        if callable(setter):
+            updated = setter(soul.soul_id, key, value)
+            if inspect.isawaitable(updated):
+                updated = await updated
+            if updated is not None:
+                return updated
+        settings = getattr(soul, "settings", None)
+        settings = dict(settings) if isinstance(settings, dict) else {}
+        settings[key] = value
+        soul.settings = settings
+        await self.plugin.soul_manager.save_soul(soul)
+        return soul
+
+    async def api_qzone_list_and_trigger(self) -> dict[str, Any]:
+        """Pages「动态」page: status + posts + friend interactions, and every action."""
+        try:
+            await self.plugin._ensure_initialized()
+            pipeline = getattr(self.plugin, "qzone_pipeline", None)
+            if pipeline is None:
+                return err_response("QQ 空间流水线未初始化")
+            method = self._get_method()
+
+            if method == "GET":
+                soul = await self._resolve_soul(self._get_query_param("soul_id"))
+                status = await pipeline.status(soul)
+                posts = await pipeline.list_posts(soul)
+                interactions = await pipeline.list_interactions(soul)
+                settings = getattr(soul, "settings", None)
+                settings = settings if isinstance(settings, dict) else {}
+                return ok_response(
+                    {
+                        "soul_id": str(getattr(soul, "soul_id", "") or ""),
+                        "qzone_enabled": self._soul_qzone_enabled(soul),
+                        "status": status,
+                        "posts": posts,
+                        "interactions": interactions,
+                        "manual_cookie_saved": bool(settings.get("qzone_cookie")),
+                        "manual_uin": str(settings.get("qzone_uin") or ""),
+                        "source_types": [
+                            {
+                                "value": value,
+                                "label": QZONE_SOURCE_LABELS.get(value, value),
+                            }
+                            for value in QZONE_SOURCE_TYPES
+                        ],
+                    }
+                )
+
+            body = await self._get_json_body()
+            action = str(body.get("action") or "status").strip().lower()
+            soul_id = str(body.get("soul_id") or "").strip()
+            soul = await self._resolve_soul(soul_id)
+            if soul is None:
+                return err_response("未找到指定角色")
+
+            if action == "toggle_qzone":
+                enabled = _as_bool(body.get("enabled", True), default=True)
+                soul = await self._save_soul_setting(soul, "qzone_enabled", enabled)
+                to_dict = getattr(soul, "to_dict", None)
+                return ok_response(
+                    {
+                        "soul_id": str(getattr(soul, "soul_id", "") or ""),
+                        "qzone_enabled": self._soul_qzone_enabled(soul),
+                        "soul": to_dict() if callable(to_dict) else {},
+                    },
+                    message=("已开启" if enabled else "已关闭") + "该角色的 QQ 空间动态",
+                )
+
+            if action == "save_credentials":
+                cookie = str(body.get("cookie") or "").strip()
+                uin = str(body.get("uin") or "").strip()
+                soul = await self._save_soul_setting(soul, "qzone_cookie", cookie)
+                soul = await self._save_soul_setting(soul, "qzone_uin", uin)
+                probe = await pipeline.client.probe(soul)
+                return ok_response(
+                    {
+                        "soul_id": str(getattr(soul, "soul_id", "") or ""),
+                        "credentials": probe,
+                        "manual_cookie_saved": bool(cookie),
+                        "manual_uin": uin,
+                    },
+                    message=probe.get("message") or "备用凭证已保存",
+                )
+
+            if action == "test_connection":
+                probe = await pipeline.client.probe(soul)
+                return ok_response(
+                    {"credentials": probe}, message=probe.get("message") or "连接测试完成"
+                )
+
+            if action == "draft":
+                source = str(body.get("source") or body.get("source_type") or "").strip()
+                run, current_slot, _ = await self.plugin.deck_engine.get_current_and_next_slot(
+                    soul_id=soul.soul_id,
+                    custom_cards=soul.state_event_cards,
+                    chronotype=self._soul_chronotype(soul),
+                )
+                draft = await pipeline.draft_post(
+                    soul, run=run, current_slot=current_slot, source_type=source
+                )
+                return ok_response(
+                    draft,
+                    message=f"已拟好一条{ draft.get('source_label') or '说说' }草稿",
+                )
+
+            if action == "publish":
+                content = str(body.get("content") or "").strip()
+                if not content:
+                    return err_response("说说正文不能为空")
+                source = str(body.get("source_type") or "MANUAL").strip()
+                result = await pipeline.publish_post(
+                    soul, content, source_type=source, force=True
+                )
+                if not result.get("ok"):
+                    return err_response(str(result.get("message") or "发布失败"))
+                posts = await pipeline.list_posts(soul)
+                status = await pipeline.status(soul)
+                return ok_response(
+                    {
+                        "tid": result.get("tid"),
+                        "content": result.get("content"),
+                        "source_type": result.get("source_type"),
+                        "posts": posts,
+                        "status": status,
+                    },
+                    message=str(result.get("message") or "已发布到 QQ 空间"),
+                )
+
+            if action == "delete":
+                tid = str(body.get("tid") or "").strip()
+                if not tid:
+                    return err_response("缺少说说 tid")
+                result = await pipeline.delete_post(soul, tid)
+                if not result.get("ok"):
+                    return err_response(str(result.get("message") or "删除失败"))
+                posts = await pipeline.list_posts(soul)
+                return ok_response(
+                    {
+                        "tid": tid,
+                        "remote_deleted": bool(result.get("remote_deleted")),
+                        "posts": posts,
+                    },
+                    message=str(result.get("message") or "已删除"),
+                )
+
+            if action == "check":
+                stats = await pipeline.run_idle_cycle(
+                    soul=soul, current_slot=None, allow_publish=False
+                )
+                posts = await pipeline.list_posts(soul)
+                interactions = await pipeline.list_interactions(soul)
+                status = await pipeline.status(soul)
+                return ok_response(
+                    {
+                        "stats": stats,
+                        "posts": posts,
+                        "interactions": interactions,
+                        "status": status,
+                    },
+                    message=str(stats.get("message") or "空间巡检完成"),
+                )
+
+            return err_response(f"未知的 qzone 操作：{action}")
+        except Exception as e:
+            logger.warning(f"[OnlyYou] api_qzone_list_and_trigger error: {e}")
+            return err_response(f"QQ 空间操作失败: {e}")
 
     # ==========================================================================
     # 6. Dashboard Overview (`dashboard/overview`)

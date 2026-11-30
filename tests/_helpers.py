@@ -62,6 +62,8 @@ def load_plugin_modules():
     import OnlyYou.core.user_relation as user_relation
     import OnlyYou.core.web_api as web_api
     import OnlyYou.prompts.templates as templates
+    import OnlyYou.qzone.client as qzone_client
+    import OnlyYou.qzone.pipeline as qzone_pipeline
     import OnlyYou.storage.db as db
     import OnlyYou.surfing.pipeline as surfing_pipeline
 
@@ -86,6 +88,8 @@ def load_plugin_modules():
         templates=templates,
         db=db,
         surfing_pipeline=surfing_pipeline,
+        qzone_client=qzone_client,
+        qzone_pipeline=qzone_pipeline,
     )
     return _MODULES
 
@@ -177,6 +181,20 @@ def make_plugin_config(**overrides):
             "private_debounce_seconds": 0.0,
         },
         "surfing_config": {},
+        "qzone_config": {
+            # Offline tests drive the gates explicitly (production defaults are
+            # 30% probability / 2 per day / 360min cooldown / 120min roam cooldown).
+            "qzone_post_cooldown_minutes": 0,
+            "qzone_post_daily_max": 0,
+            "qzone_post_trigger_probability": 100,
+            "qzone_auto_reply_comments": True,
+            "qzone_auto_like_friends": True,
+            "qzone_auto_comment_friends": True,
+            "qzone_max_reply_rounds_per_user": 2,
+            "qzone_roam_cooldown_minutes": 0,
+            "qzone_daily_friend_comment_max": 0,
+            "qzone_interact_min_tier": 2,
+        },
         "model_and_tts_config": {},
     }
     # Deep-merge the dict sections so a test can override one key without losing
@@ -186,6 +204,7 @@ def make_plugin_config(**overrides):
         "roguelite_schedule_config",
         "relationship_config",
         "atmosphere_config",
+        "qzone_config",
     ):
         patch = overrides.get(section)
         if isinstance(patch, dict):
@@ -654,6 +673,16 @@ async def build_fake_plugin(
         schedule_mutator=schedule_mutator,
         plugin_config=config,
     )
+    qzone_client = mods.qzone_client.QzoneClient(context=context)
+    qzone_pipeline = mods.qzone_pipeline.QzonePipeline(
+        client=qzone_client,
+        model_hub=hub,
+        memory_manager=memory,
+        session_buffer=buffer,
+        user_relation=relation,
+        db=db,
+        plugin_config=config,
+    )
 
     plugin = FakePlugin(
         context=context,
@@ -671,6 +700,8 @@ async def build_fake_plugin(
         context_budget=budget,
         surfing_pipeline=pipeline,
         config_manager=config_manager,
+        qzone_client=qzone_client,
+        qzone_pipeline=qzone_pipeline,
     )
     api = mods.web_api.OnlyYouWebAPI(plugin)
     plugin.web_api = api

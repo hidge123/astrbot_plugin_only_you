@@ -498,6 +498,7 @@ class UserRelationManager:
         is_direct_mention: bool = False,
         is_private: bool = False,
         now: Optional[float] = None,
+        gain_override: Optional[float] = None,
     ) -> Optional[UserProfile]:
         """Settle affinity **only for a turn the bot really answered** (v2.12).
 
@@ -508,6 +509,10 @@ class UserRelationManager:
           ``AFFINITY_SLOWDOWN_THRESHOLD`` (60);
         * hard daily cap (``+5.0``) so one afternoon of spam cannot max affinity;
         * L1 -> L2 promotion requires interactions **AND** affinity thresholds.
+
+        ``gain_override`` (v2.15) lets a non-chat effective interaction (a Qzone
+        comment reply / friend-feed comment) settle a smaller, fixed gain while
+        still obeying the same cooldown and daily cap.
         """
         if user is None:
             return None
@@ -535,6 +540,11 @@ class UserRelationManager:
             if (is_direct_mention or is_private)
             else self.affinity_gain_group
         )
+        if gain_override is not None:
+            try:
+                gain = float(gain_override)
+            except (TypeError, ValueError):
+                pass
         try:
             current_affinity = float(user.affinity)
         except (TypeError, ValueError):

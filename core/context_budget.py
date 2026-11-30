@@ -37,6 +37,7 @@ from ..prompts.templates import (
     IDLE_STATE_INJECTION_PROMPT,
     MEMORY_TIME_CONTEXT_PROMPT,
     MUTATION_MONOLOGUE_INJECTION_PROMPT,
+    QZONE_RECENT_EVENTS_PROMPT,
     USER_RELATION_CONTEXT_PROMPT,
 )
 
@@ -67,6 +68,25 @@ def _clean_text(value: Any) -> str:
     if value is None:
         return ""
     return str(value).strip()
+
+
+def _relative_time_text(timestamp: Any, now: Optional[float] = None) -> str:
+    """Render a compact Chinese relative-time label (``刚刚`` / ``25分钟前``)."""
+    try:
+        ts = float(timestamp or 0.0)
+    except (TypeError, ValueError):
+        ts = 0.0
+    if ts <= 0:
+        return "时间未知"
+    now_ts = float(now if now is not None else time.time())
+    diff = max(0.0, now_ts - ts)
+    if diff < 60:
+        return "刚刚"
+    if diff < 3600:
+        return f"{int(diff // 60)}分钟前"
+    if diff < 86400:
+        return f"{int(diff // 3600)}小时前"
+    return f"{int(diff // 86400)}天前"
 
 
 @dataclass
@@ -141,6 +161,8 @@ class SessionBuffer:
         # per session kept when the extraction LLM call / JSON parse failed.
         self._overflow_tasks: set = set()
         self._retry_batches: dict[str, list[BufferedMessage]] = {}
+        # v2.15: per-Soul "recent Qzone activity" summary slots (max 5, TTL 24h).
+        self._recent_qzone_events: dict[str, list[dict[str, Any]]] = {}
 
     @property
     def cfg(self) -> dict[str, Any]:
@@ -670,6 +692,138 @@ class SessionBuffer:
         if not self._watched_videos:
             return "（今天还没刷到特别想分享的视频）"
         return "\n   ".join(f"- {v}" for v in self._watched_videos[-2:])
+
+    # ==================================================================
+    # v2.15 QQ 空间 → 聊天的「单向短期印象桥接」
+    #
+    # 空间是围绕单条说说 (tid) 的树状半公开评论区，直接塞进 15 条聊天滑窗会
+    # 打乱对话流（甚至把公开评论区的内容错当私聊上下文）。这里改为按角色隔离
+    # 的「近期空间动态与互动摘要槽」：每条事件一行紧凑摘要，最多保留 5 条、
+    # TTL 24 小时，只注入 System Prompt 状态区，绝不伪造 user/assistant 轮次。
+    # ==================================================================
+    #: 每个角色最多保留的空间事件条数。
+    QZONE_EVENT_MAX = 5
+    #: 空间事件在摘要槽里的存活时长（24h）。
+    QZONE_EVENT_TTL_SECONDS = 24 * 3600.0
+    #: 单条说说事件最多保留的互动明细行数（盖楼摘要防膨胀）。
+    QZONE_EVENT_MAX_DETAILS = 3
+
+    def record_qzone_event(
+        self,
+        soul_id: str,
+        text: str,
+        kind: str = "post",
+        key: str = "",
+        timestamp: Optional[float] = None,
+        detail: str = "",
+    ) -> None:
+        """Record one Qzone event (new post / comment reply / friend interaction).
+
+        ``key`` (usually the post ``tid``) merges repeated events about the same
+        post into one compact entry instead of flooding the 5-slot bucket.
+        """
+        soul = _clean_text(soul_id)
+        headline = _clean_text(text)
+        if not soul or not headline:
+            return
+        now = float(timestamp if timestamp is not None else time.time())
+        bucket = self._recent_qzone_events.setdefault(soul, [])
+        entry: Optional[dict[str, Any]] = None
+        if key:
+            for item in bucket:
+                if str(item.get("key") or "") == str(key):
+                    entry = item
+                    break
+        detail_text = _clean_text(detail)
+        if entry is None:
+            entry = {
+                "kind": _clean_text(kind) or "post",
+                "key": _clean_text(key),
+                "text": headline,
+                "ts": now,
+                "details": [],
+            }
+            bucket.append(entry)
+        else:
+            entry["text"] = headline
+            entry["ts"] = now
+            entry["kind"] = _clean_text(kind) or entry.get("kind") or "post"
+        if detail_text:
+            details = entry.setdefault("details", [])
+            details.append({"ts": now, "text": detail_text})
+            if len(details) > self.QZONE_EVENT_MAX_DETAILS:
+                del details[: len(details) - self.QZONE_EVENT_MAX_DETAILS]
+        self._prune_qzone_events(now)
+        bucket = self._recent_qzone_events.get(soul, [])
+        if len(bucket) > self.QZONE_EVENT_MAX:
+            del bucket[: len(bucket) - self.QZONE_EVENT_MAX]
+
+    def _prune_qzone_events(self, now: Optional[float] = None) -> None:
+        now_ts = float(now if now is not None else time.time())
+        for soul in list(self._recent_qzone_events.keys()):
+            fresh = [
+                item
+                for item in self._recent_qzone_events.get(soul, [])
+                if (now_ts - float(item.get("ts") or 0.0)) <= self.QZONE_EVENT_TTL_SECONDS
+            ]
+            if fresh:
+                self._recent_qzone_events[soul] = fresh
+            else:
+                self._recent_qzone_events.pop(soul, None)
+
+    def get_recent_qzone_events(
+        self, soul_id: str, limit: Optional[int] = None
+    ) -> list[dict[str, Any]]:
+        """Return the Soul's recent Qzone events (oldest first, pruned by TTL)."""
+        self._prune_qzone_events()
+        bucket = list(self._recent_qzone_events.get(_clean_text(soul_id), []))
+        if limit is not None and limit > 0:
+            bucket = bucket[-limit:]
+        return bucket
+
+    def format_recent_qzone_events(
+        self, soul_id: str, now: Optional[float] = None
+    ) -> str:
+        """Render the chat-injected ``[🌟 你近期的 QQ 空间动态…]`` lines."""
+        events = self.get_recent_qzone_events(soul_id)
+        if not events:
+            return ""
+        now_ts = float(now if now is not None else time.time())
+        lines: list[str] = []
+        for event in events:
+            lines.append(f"- [{_relative_time_text(event.get('ts'), now_ts)}] {event.get('text', '')}")
+            for detail in event.get("details") or []:
+                lines.append(
+                    f"  └─ [{_relative_time_text(detail.get('ts'), now_ts)}] "
+                    f"{detail.get('text', '')}"
+                )
+        return "\n".join(lines)
+
+    def remove_qzone_event(self, soul_id: str, key: str) -> int:
+        """Drop the event of one post (``key`` = ``tid``); returns removed count."""
+        soul = _clean_text(soul_id)
+        target = _clean_text(key)
+        if not soul or not target:
+            return 0
+        bucket = self._recent_qzone_events.get(soul)
+        if not bucket:
+            return 0
+        kept = [item for item in bucket if str(item.get("key") or "") != target]
+        removed = len(bucket) - len(kept)
+        if kept:
+            self._recent_qzone_events[soul] = kept
+        else:
+            self._recent_qzone_events.pop(soul, None)
+        return removed
+
+    def clear_qzone_events(self, soul_id: str = "") -> int:
+        """Drop the Qzone event bucket of one Soul (``""`` = all Souls)."""
+        soul = _clean_text(soul_id)
+        if soul:
+            return len(self._recent_qzone_events.pop(soul, []) or [])
+        removed = sum(len(bucket) for bucket in self._recent_qzone_events.values())
+        self._recent_qzone_events.clear()
+        return removed
 
 
 class ContextBudgetManager:
@@ -1392,6 +1546,18 @@ class ContextBudgetManager:
                     recent_watched_video_text=self.session_buffer.get_recent_watched_video_text(),
                 )
             )
+            # v2.15: 空间 → 聊天的单向短期印象桥接（只注入状态区，不伪造聊天轮次）。
+            try:
+                qzone_events_text = self.session_buffer.format_recent_qzone_events(
+                    getattr(soul, "soul_id", "")
+                )
+            except Exception as e:  # noqa: BLE001 - never break the LLM hook
+                logger.debug(f"[OnlyYou] qzone events render failed: {e}")
+                qzone_events_text = ""
+            if qzone_events_text:
+                additions.append(
+                    QZONE_RECENT_EVENTS_PROMPT.format(events_text=qzone_events_text)
+                )
 
         if current_slot.mutated and current_slot.mutation_monologue:
             additions.append(
