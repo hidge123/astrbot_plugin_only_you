@@ -2,7 +2,7 @@
 
 > **“在各个群聊里，我是能和大家接梗互损、会顺手往群里丢沙雕视频的鲜活 AI 网友；我每天按自己的作息曲线（早睡早起 / 规律 / 夜猫子）排出一整条 24 小时动态时间轴——睡觉卡完全静默、繁忙卡带着 0%→100% 进度条闷头干活并在结束时随机结算一句今日成果、冲浪卡真的去刷 B站/抖音、空闲游荡卡则翻群吃瓜或发呆想起旧事；我还会根据你的消息或刷到的视频实时切分 / 延展时间块。”**
 >
-> **当前版本：v3.1.1（Patch）**：兜底行动卡精简为四类各 1 张中性卡、自定义池只按缺失类型补 1 张；人设 Prompt 预算默认 4000 字并可在 Pages 调整、超预算告警；Persona 可重新生成当前角色卡且保留其他配置。3.1 的主模型基模 / 多模型继承与 3.0 的 Pages「设置」统一入口保持不变。
+> **当前版本：v3.2.0（Minor）**：赛博冲浪深度升级（B 站三路推荐 / 抖音解析 / 按角色持久化去重 / 双向看片 / 多形态分享）+ 私聊连续消息防抖（默认 2 秒）；3.1.1 的兜底卡精简、人设 Prompt 预算可调与 Persona 重新生成角色卡一并包含。
 >
 > **v2.12 是「记忆与主动对话质量」版本**：长期记忆升级为 **RAG 三段式**——写入侧四类 `memory_type`（人物画像 / 关系共识 / 近期状态 / 短期情节）+ Embedding 语义去重 + `superseded_by` 版本替代 + 真实事件时间 `event_at`；读取侧「上下文感知 Query → 向量 + BM25 + 分层保底的 Top-24 粗排 → Rerank 精排 → 最低相关性门闸（不相关绝不硬塞）→ 计入时间标签的预算裁剪 → True-Hit 强化」；T2→T3 只允许 `profile` / `relationship` 且重要度 ≥ 8、跨天有效命中 ≥ 8 次。用户身份新增**曾用名 / 多昵称归一**（`canonical_name` + `aliases` + 平台账号自动归并记忆），**只有真实回复才结算好感**（180s 冷却 / 每日 +5 上限 / L1→L2 双门槛 AND）。主动对话改为**低频 + 概率 + 每日上限 + 70% 全新人设话题**，并用「最近 5 条主动消息」做反反复读约束，彻底告别「草…想起你那天聊骚」式循环复读。
 >
@@ -159,7 +159,7 @@
 - **好感曲线**：`on_any_message` 只解析身份（`resolve_user` 默认不加分）；只有 `on_llm_response_hook` 真正生成回复后才 `record_effective_interaction`——180s 冷却、普通群聊 +0.4 / 直接或私聊 +0.6、好感 ≥ 60 减速、每日 +5.0 封顶；L1→◆L2 必须同时满足互动次数与好感度（默认 40 / 30，均可配）。
 - **主动对话节奏**：`IDLE_ROAM` 冷却默认 120 分钟、触发概率 35%、每日上限 3 条；话题模式 70% 走全新 `PERSONA_TOPIC`（6 个灵感切面：当下行动 / 兴趣癖好 / 居所氛围 / 主业吐槽 / 好奇提问 / 世界观日常），30% 走 `MEMORY_MUSE`（只抽 1 条、72h 内聊过跳过；抽不到就无缝切人设话题，**绝不再回退全量记忆列表硬抽**）；最近 5 条主动消息写入运行态并作为负面约束注入 Prompt，禁止重复话题与相同句首 / 句尾用字。
 
-### ㉑ 赛博冲浪深度升级：千人千面推荐 · 立体看片 · 双向看片（v2.14）
+### ㉑ 赛博冲浪深度升级：千人千面推荐 · 立体看片 · 双向看片（v3.2.0）
 
 - **千人千面推荐源（B 站三路混合）**：人设关键词搜索（`wbi/search/type`，随机排序 / 页码，约占 60% 候选）+ Cookie 首页个性化推荐（`wbi/index/top/feed/rcmd`，随机 `fresh_idx`）+ 全站热门随机翻页（`popular`，`pn=1..5`，跳过已看）；轻量内置 WBI 签名（`img_key` / `sub_key` 内存缓存 6h，失败平滑降级免签名），无重型依赖。
 - **抖音真实热点**：优先对接 `douyin_api_base` 解析服务（`fetch_hot_search_result` / `hybrid/video_data` / `fetch_video_comments`），回退 `iesdouyin.com` 公开热点视频 / 热点词榜单，并按角色 `surfing_preferences` 做偏好相关性排序。
@@ -251,7 +251,7 @@
 
 ```text
 OnlyYou/
-├── metadata.yaml                # 插件元数据（version: 3.1.1）
+├── metadata.yaml                # 插件元数据（version: 3.2.0）
 ├── requirements.txt             # Python 依赖
 ├── main.py                      # 插件入口：三态门禁 / selected_provider / LLM 钩子 / on_decorating_result TTS / 后台任务 / 指令
 ├── core/                        # 核心逻辑
@@ -290,8 +290,8 @@ OnlyYou/
 
 | 文档路径 | 文档名称 | 核心内容概述 |
 | :--- | :--- | :--- |
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | **技术架构设计 (v3.1)** | 三态门禁 × 四类行动卡、24h 动态时间轴与作息曲线、输入驱动的受限微调、**RAG 分级记忆（四类 memory_type / 语义去重 / Supersede / 混合召回 / 最低相关性门闸）**、身份归一（曾用名 / 规范称呼）、好感曲线、主动对话节奏（概率 / 每日上限 / 人设话题 / 反反复读）、上下文预算、**Persona 接管**、Soul JSON 唯一真源与 revision 裁决、多角色模型（含 Embedding / Rerank）与 `selected_provider`、读空气概率/预算门闸、冲浪分享门禁、运行态持久化、配置分层、34 条 Web API 与控制台结构。 |
-| **[docs/UPGRADE.md](docs/UPGRADE.md)** | **生产升级与迁移指南 (v3.1)** | 自动迁移清单与幂等 flag → 备份 → 部署 / 热重载 → 日志与数据校验 → Pages / 功能抽检 → 回滚；含**解绑 / 清空类操作的「清理 vs 保留」语义表**、重启语义、v2.8.2~v2.11 版本迁移条目与 FAQ。 |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | **技术架构设计 (v3.2)** | 三态门禁 × 四类行动卡、24h 动态时间轴与作息曲线、输入驱动的受限微调、**RAG 分级记忆（四类 memory_type / 语义去重 / Supersede / 混合召回 / 最低相关性门闸）**、身份归一（曾用名 / 规范称呼）、好感曲线、主动对话节奏（概率 / 每日上限 / 人设话题 / 反反复读）、上下文预算、**Persona 接管**、Soul JSON 唯一真源与 revision 裁决、多角色模型（含 Embedding / Rerank）与 `selected_provider`、读空气概率/预算门闸、冲浪分享门禁、运行态持久化、配置分层、34 条 Web API 与控制台结构。 |
+| **[docs/UPGRADE.md](docs/UPGRADE.md)** | **生产升级与迁移指南 (v3.2)** | 自动迁移清单与幂等 flag → 备份 → 部署 / 热重载 → 日志与数据校验 → Pages / 功能抽检 → 回滚；含**解绑 / 清空类操作的「清理 vs 保留」语义表**、重启语义、v2.8.2~v2.11 版本迁移条目与 FAQ。 |
 | **AGENTS.md（本地工程手册，GitHub 不可见）** | **开发、部署与联调规范** | 目录与模块职责、敏感信息安全规范、**AstrBot v4 底层机制与避坑指南**（`selected_provider`、Persona 段替换、`on_decorating_result`、`plugin_settings`、Provider 实例化）、**24h 时间轴不变量与繁忙结算契约**、Docker 部署、SSH 隧道 + OpenAPI 真机联调流程。⚠️ **该文件已在 `.gitignore` 中忽略，仅本地工程维护使用，GitHub 仓库不可见（因此本表不提供 Markdown 链接）**；GitHub 可见文档为 `README.md` + `docs/ARCHITECTURE.md` / `docs/UPGRADE.md`。 |
 
 ---
@@ -303,7 +303,7 @@ OnlyYou/
    - 在 Pages「设置」页统一调整 Roguelite / 主动搭话 / 读空气 / 记忆与 RAG / 关系成长 / 冲浪抓取（保存后热更新即时生效；角色总开关、后台视频源、用户等级名单仍由各业务页 / Soul JSON 管理）；
    - 打开插件 Pages 控制台，在「模型」页为**当前角色**配置 **主模型（基模 · 必填）/ 对话 / 决策 / 视频解析 / TTS**（配置写入该角色 `souls/<soul_id>.json` 的 `model_config`）；
    - 在「角色卡」页手填或 AI 生成角色卡；在「会话 / 机器人接口」页把机器人接口绑定到角色并设置默认角色兜底。
-3. **从旧版本升级到 v3.1**：**先备份 `only_you.db`（以及整个插件数据目录），再阅读 [docs/UPGRADE.md](docs/UPGRADE.md) 执行升级与迁移校验**。首次启动会自动把旧 SQLite 角色数据落盘为 `souls/*.json`、迁移旧 UMO 绑定与全局模型配置，并把 `users` 关系列按角色拆分到 `user_relations`；v2.11 另会幂等补充 `proactive_enabled` 列（一次性 flag 全部成功才写入，失败下次启动自动重试）。
+3. **从旧版本升级到 v3.2**：**先备份 `only_you.db`（以及整个插件数据目录），再阅读 [docs/UPGRADE.md](docs/UPGRADE.md) 执行升级与迁移校验**。首次启动会自动把旧 SQLite 角色数据落盘为 `souls/*.json`、迁移旧 UMO 绑定与全局模型配置，并把 `users` 关系列按角色拆分到 `user_relations`；v2.11 另会幂等补充 `proactive_enabled` 列（一次性 flag 全部成功才写入，失败下次启动自动重试）。
 4. **本地离线测试（零网络、无需安装 AstrBot / pytest）**：
 
    ```bash
