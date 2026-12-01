@@ -52,6 +52,7 @@ class TestFrontendSyntax(unittest.TestCase):
             "page-relations.js",
             "page-memory.js",
             "page-surfing.js",
+            "page-moments.js",
             "page-models.js",
             "page-sessions.js",
             "page-settings.js",

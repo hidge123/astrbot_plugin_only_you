@@ -251,6 +251,58 @@ class DatabaseManager:
         # v2.14: 雪碧图 / 弹幕抽样 / 播放点赞 / 命中偏好 / 时长（幂等迁移旧库）。
         await self._ensure_surfing_columns()
 
+        # 8. QQ 空间说说表（Bot 自己发的 + 互动过的好友说说）
+        #    ``tid`` 是空间说说的唯一 ID；``is_own`` 区分自己发的与巡访好友看到的。
+        await self.execute(
+            """
+            CREATE TABLE IF NOT EXISTS qzone_posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                soul_id TEXT NOT NULL,
+                tid TEXT NOT NULL,
+                author_uin TEXT NOT NULL,
+                is_own INTEGER NOT NULL DEFAULT 1,
+                source_type TEXT NOT NULL DEFAULT 'PERSONA_MOMENT',
+                content TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            """
+        )
+        await self.execute(
+            "CREATE INDEX IF NOT EXISTS idx_qzone_posts_soul "
+            "ON qzone_posts(soul_id, is_own, created_at);"
+        )
+        await self.execute(
+            "CREATE INDEX IF NOT EXISTS idx_qzone_posts_tid ON qzone_posts(soul_id, tid);"
+        )
+
+        # 9. QQ 空间互动幂等记录表（评论 / 点赞 / 已读忽略）
+        #    ``comment_id`` + ``action_type`` 是重启后不重复回复同一条评论的唯一真源；
+        #    ``tid`` + ``target_uin`` 用于统计单帖单用户往返轮数（防盖楼死循环）。
+        await self.execute(
+            """
+            CREATE TABLE IF NOT EXISTS qzone_interactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                soul_id TEXT NOT NULL,
+                tid TEXT NOT NULL,
+                action_type TEXT NOT NULL,
+                target_uin TEXT NOT NULL,
+                target_name TEXT NOT NULL DEFAULT '',
+                comment_id TEXT NOT NULL DEFAULT '',
+                target_content TEXT NOT NULL DEFAULT '',
+                bot_reply TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+            """
+        )
+        await self.execute(
+            "CREATE INDEX IF NOT EXISTS idx_qzone_interactions_soul "
+            "ON qzone_interactions(soul_id, created_at);"
+        )
+        await self.execute(
+            "CREATE INDEX IF NOT EXISTS idx_qzone_interactions_dedupe "
+            "ON qzone_interactions(soul_id, tid, comment_id, action_type);"
+        )
+
     async def _table_columns(self, table: str) -> set[str]:
         """Return the existing column names of ``table`` (empty set on failure)."""
         try:

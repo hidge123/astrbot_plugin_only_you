@@ -8,6 +8,7 @@ help: |
   /onlyyou memory [list|add|extract|gc] - 查看记忆列表、添加测试记忆、立即提炼或触发遗忘清理(GC)
   /onlyyou tier <user_id> <1|2|3> - 查看或设置用户的三级关系等级 (L1/L2/L3)
   /onlyyou surf - 手动触发一次 B站/抖音赛博冲浪看片与分享测试
+  /onlyyou qzone [status|post|check] - QQ 空间连接状态 / 立即发一条说说 / 立即巡检评论与好友动态
   /onlyyou unread [list|flush|clear] - 查看/立即补回/清空因休息或繁忙错过的未读消息
   /onlyyou help - 显示完整指令列表
 version: 3.2.0

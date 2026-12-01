@@ -175,6 +175,8 @@ from .prompts.templates import (
     SHARED_VIDEO_CONTEXT_PROMPT,
     UNREAD_PRIVATE_CATCHUP_PROMPT,
 )
+from .qzone.client import QzoneClient
+from .qzone.pipeline import QzonePipeline
 from .storage.db import DatabaseManager
 from .surfing.link_resolver import extract_video_targets
 from .surfing.pipeline import CyberSurfingPipeline
@@ -670,7 +672,17 @@ class OnlyYouPlugin(Star):
     #: command list is rendered from those CommandFilters, and the listener
     #: below uses this set to catch typos before they fall through to the LLM.
     ONLYYOU_SUBCOMMANDS = frozenset(
-        {"status", "state", "reroll", "tier", "memory", "surf", "unread", "help"}
+        {
+            "status",
+            "state",
+            "reroll",
+            "tier",
+            "memory",
+            "surf",
+            "qzone",
+            "unread",
+            "help",
+        }
     )
 
     #: Reply sent when a non-admin tries the bare group name or an unknown
@@ -760,6 +772,17 @@ class OnlyYouPlugin(Star):
             memory_manager=self.memory_manager,
             session_buffer=self.session_buffer,
             schedule_mutator=self.schedule_mutator,
+            plugin_config=self.config,
+        )
+        # v2.15: QQ 空间主动发说说 + 空间互动（仅 IDLE 心跳 / 手动触发）。
+        self.qzone_client = QzoneClient(context=self.context)
+        self.qzone_pipeline = QzonePipeline(
+            client=self.qzone_client,
+            model_hub=self.model_hub,
+            memory_manager=self.memory_manager,
+            session_buffer=self.session_buffer,
+            user_relation=self.user_relation,
+            db=self.db,
             plugin_config=self.config,
         )
         self.web_api = OnlyYouWebAPI(plugin=self)
@@ -974,6 +997,12 @@ class OnlyYouPlugin(Star):
             await self.model_hub.dispose()
         except Exception as e:
             logger.warning(f"[OnlyYou] model_hub dispose failed: {e}")
+        qzone_client = getattr(self, "qzone_client", None)
+        if qzone_client is not None:
+            try:
+                await qzone_client.close()
+            except Exception as e:  # noqa: BLE001 - shutdown must never be blocked
+                logger.debug(f"[OnlyYou] qzone client close failed: {e}")
         # v2.8: flush the runtime-state snapshot **before** closing the DB. The
         # persister swallows its own errors, so shutdown is never blocked.
         persister = getattr(self, "_persist_runtime_state", None)
@@ -2946,14 +2975,12 @@ class OnlyYouPlugin(Star):
                     allowed_platforms=allowed_platforms,
                     blocked_platforms=blocked_platforms,
                 )
-                return
-            review = await self.surfing_pipeline.surf_once(
-                soul=soul, current_state=BotState.IDLE
-            )
-            await self._maybe_share_surfed_video(soul, run, current_slot, review)
-            return
-
-        if action == ActionType.IDLE_ROAM:
+            else:
+                review = await self.surfing_pipeline.surf_once(
+                    soul=soul, current_state=BotState.IDLE
+                )
+                await self._maybe_share_surfed_video(soul, run, current_slot, review)
+        elif action == ActionType.IDLE_ROAM:
             await self._run_idle_roam_action(
                 soul,
                 run,
@@ -2961,6 +2988,39 @@ class OnlyYouPlugin(Star):
                 allowed_platforms=allowed_platforms,
                 blocked_platforms=blocked_platforms,
             )
+
+        # v2.15: QQ 空间巡检（回复自己说说下的新评论 / 巡访 ★L3·◆L2 好友 / 可能发一条说说）。
+        qzone_tick = getattr(self, "_maybe_run_qzone_heartbeat", None)
+        if callable(qzone_tick):
+            await qzone_tick(soul, run, current_slot)
+
+    async def _maybe_run_qzone_heartbeat(
+        self, soul: Any, run: Any = None, current_slot: Any = None
+    ) -> dict[str, Any]:
+        """Run one QQ Zone heartbeat tick for an IDLE Soul (never raises)."""
+        pipeline = getattr(self, "qzone_pipeline", None)
+        if pipeline is None:
+            return {"ok": False, "message": "qzone pipeline unavailable"}
+        try:
+            if not pipeline.is_enabled(soul):
+                return {"ok": False, "skipped": True, "message": "空间动态总开关已关闭"}
+            stats = await pipeline.run_idle_cycle(
+                soul=soul, run=run, current_slot=current_slot
+            )
+            if stats.get("replied") or stats.get("liked") or stats.get("commented") or stats.get(
+                "posted"
+            ):
+                logger.info(
+                    "[OnlyYou] Qzone heartbeat: replied=%s liked=%s commented=%s posted=%s",
+                    stats.get("replied"),
+                    stats.get("liked"),
+                    stats.get("commented"),
+                    stats.get("posted"),
+                )
+            return stats if isinstance(stats, dict) else {"ok": True}
+        except Exception as exc:  # noqa: BLE001 - never break the heartbeat loop
+            logger.warning(f"[OnlyYou] Qzone heartbeat failed: {exc}")
+            return {"ok": False, "message": str(exc)}
 
     async def _build_surf_share_media(
         self, soul: Any, video: Any, review: Any = None
@@ -3940,6 +4000,13 @@ class OnlyYouPlugin(Star):
         async for result in self._dispatch_onlyyou(event, "surf"):
             yield result
 
+    @onlyyou.command("qzone")
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    async def onlyyou_qzone(self, event: AstrMessageEvent):
+        """QQ 空间动态：status 连接状态 / post 立即发一条说说 / check 立即巡检评论与好友动态"""
+        async for result in self._dispatch_onlyyou(event, "qzone"):
+            yield result
+
     @onlyyou.command("unread")
     @filter.permission_type(filter.PermissionType.ADMIN)
     async def onlyyou_unread(self, event: AstrMessageEvent):
@@ -3964,6 +4031,7 @@ class OnlyYouPlugin(Star):
             "• /onlyyou tier [user_id] [1|2|3] - 查看或修改用户关系等级（★L3=管理员级，无好感度）\n"
             "• /onlyyou memory [list|gc|extract|add] - 管理三级记忆与遗忘GC\n"
             "• /onlyyou surf - 在 IDLE 状态下触发一次刷视频\n"
+            "• /onlyyou qzone [status|post|check] - QQ 空间连接状态 / 立即发一条说说 / 立即巡检评论与好友动态\n"
             "• /onlyyou unread [list|flush|clear] - 查看/立即补回/清空因休息或繁忙错过的未读消息\n"
             "• /onlyyou help - 显示本指令列表"
         )
@@ -4268,6 +4336,133 @@ class OnlyYouPlugin(Star):
                     f"{formed_text}{archived_text}] {m.content} (关键词:{m.keywords})"
                 )
             yield event.plain_result("\n".join(lines))
+            return
+
+        if sub == "qzone":
+            pipeline = getattr(self, "qzone_pipeline", None)
+            if pipeline is None:
+                yield event.plain_result("❌ QQ 空间流水线未初始化。")
+                return
+            action = tokens[1].lower() if len(tokens) >= 2 else "status"
+            if action == "status":
+                status = await pipeline.status(soul)
+                credentials = status.get("credentials") or {}
+                gates = status.get("gates") or {}
+                switches = status.get("switches") or {}
+                lines = [
+                    "🌌 【OnlyYou QQ 空间状态】",
+                    "• 总开关："
+                    + ("已开启" if status.get("enabled") else "已关闭（Pages「动态」页可开启）"),
+                    "• 空间凭证："
+                    + ("✅ " if credentials.get("ready") else "⚠️ ")
+                    + str(credentials.get("message") or credentials.get("error") or "未获取"),
+                ]
+                if credentials.get("uin"):
+                    source_label = (
+                        "协议端自动" if credentials.get("source") == "auto" else "手动备用 Cookie"
+                    )
+                    lines.append(f"• 绑定 QQ：{credentials.get('uin')}（{source_label}）")
+                lines.append(
+                    f"• 今日已发：{gates.get('posts_today', 0)}/"
+                    f"{gates.get('daily_max', 0) or '不限'} 条"
+                    f" | 冷却 {gates.get('cooldown_minutes', 0)} 分钟"
+                    f" | 触发概率 {gates.get('trigger_probability', 0)}%"
+                )
+                lines.append(
+                    "• 巡检开关：回复评论 "
+                    + ("开" if switches.get("auto_reply_comments") else "关")
+                    + " / 点赞好友 "
+                    + ("开" if switches.get("auto_like_friends") else "关")
+                    + " / 评论好友 "
+                    + ("开" if switches.get("auto_comment_friends") else "关")
+                )
+                onebot = status.get("onebot") or {}
+                channel = str(status.get("publish_channel") or "")
+                if channel == "onebot":
+                    lines.append(
+                        "• 发布通道：协议端直发"
+                        f"（{onebot.get('app') or 'OneBot'} {onebot.get('version') or ''}，发/删免 Cookie）"
+                    )
+                elif channel == "cookie":
+                    lines.append("• 发布通道：Web Cookie（备用凭证）")
+                elif onebot.get("bound"):
+                    lines.append(
+                        "• 发布通道：协议端直发待验证"
+                        f"（{onebot.get('app') or 'OneBot'}）；评论巡检仍需要 Cookie"
+                    )
+                else:
+                    lines.append("• 发布通道：未绑定 OneBot 协议端，且没有可用 Cookie")
+                if status.get("can_publish"):
+                    lines.append("• 当前可自动发说说：✅（冷却与每日上限均已通过）")
+                else:
+                    lines.append(
+                        "• 当前不可自动发说说："
+                        + str(status.get("publish_blocked_reason") or "未知原因")
+                    )
+                yield event.plain_result("\n".join(lines))
+                return
+            if not pipeline.is_enabled(soul):
+                yield event.plain_result(
+                    "📴 空间动态总开关已关闭：请先在 Pages「动态」页开启该角色的 QQ 空间动态。"
+                )
+                return
+            run, cur_slot, _ = await self.deck_engine.get_current_and_next_slot(
+                soul_id=soul.soul_id,
+                custom_cards=soul.state_event_cards,
+                chronotype=soul.chronotype,
+            )
+            await self._settle_finished_busy_blocks(soul, run)
+            if action == "post":
+                draft = await pipeline.draft_post(
+                    soul, run=run, current_slot=cur_slot
+                )
+                if not draft.get("content"):
+                    yield event.plain_result("🌌 本次没有生成出可发布的说说草稿。")
+                    return
+                result = await pipeline.publish_post(
+                    soul,
+                    draft["content"],
+                    source_type=draft["source_type"],
+                    run=run,
+                    current_slot=cur_slot,
+                    force=True,
+                )
+                if not result.get("ok"):
+                    yield event.plain_result(f"❌ 发说说失败：{result.get('message')}")
+                    return
+                yield event.plain_result(
+                    f"🌌 【已发布 QQ 空间说说 · {draft.get('source_label')}】\n"
+                    f"{result.get('content')}\n"
+                    f"• tid: {result.get('tid')}"
+                )
+                return
+            if action == "check":
+                if cur_slot.state != BotState.IDLE:
+                    yield event.plain_result(
+                        f"⛔ 当前处于【{cur_slot.state.value} ({cur_slot.title})】，"
+                        "空间巡检仅在 IDLE 空闲状态下执行（休息 / 繁忙时不打扰）。"
+                    )
+                    return
+                stats = await pipeline.run_idle_cycle(
+                    soul=soul,
+                    run=run,
+                    current_slot=cur_slot,
+                    allow_publish=False,
+                )
+                if not stats.get("ok"):
+                    yield event.plain_result(
+                        f"⚠️ 空间巡检未完成：{stats.get('message') or '未知原因'}"
+                    )
+                    return
+                yield event.plain_result(
+                    "🌌 【QQ 空间巡检完成】\n"
+                    f"• 回复自己说说的新评论：{stats.get('replied', 0)} 条"
+                    f"（忽略 {stats.get('ignored', 0)} 条）\n"
+                    f"• 给好友说说点赞：{stats.get('liked', 0)} 条"
+                    f" / 评论：{stats.get('commented', 0)} 条"
+                )
+                return
+            yield event.plain_result("用法：/onlyyou qzone [status|post|check]")
             return
 
         if sub == "surf":

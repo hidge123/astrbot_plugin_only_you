@@ -39,7 +39,7 @@ class TestRuntimeConfigSchema(unittest.TestCase):
     def test_legacy_conf_schema_file_is_gone(self):
         assert not os.path.exists(os.path.join(PROJECT_ROOT, "_conf_schema.json"))
 
-    def test_six_sections_and_two_tiers(self):
+    def test_seven_sections_and_two_tiers(self):
         sections = config_manager.SECTIONS
         assert [item.id for item in sections] == [
             "schedule",
@@ -48,6 +48,7 @@ class TestRuntimeConfigSchema(unittest.TestCase):
             "memory",
             "relationship",
             "surfing",
+            "qzone",
         ]
         for section in sections:
             assert section.title and section.icon and section.description
@@ -64,6 +65,7 @@ class TestRuntimeConfigSchema(unittest.TestCase):
             "memory_and_context_config",
             "relationship_config",
             "surfing_config",
+            "qzone_config",
         }
         # Group B (proactive / unread) intentionally shares the roguelite group.
         proactive = config_manager.SECTION_MAP["proactive"]

@@ -14,7 +14,7 @@ AstrBot 原生插件配置（``_conf_schema.json``）已退场，Pages「设置�
    子模块无需重建即可读到新值；同时触发子模块 ``reload_config()`` 与插件心跳唤醒。
 4. **常规 / 高级双层**：每个字段带 ``advanced`` 标记，Pages 设置页默认折叠高级参数。
 
-六大数据分组（前端 section id → 存储分组）：
+七大数据分组（前端 section id → 存储分组）：
 
 ==========================  =====================================
 section                      storage group
@@ -25,6 +25,7 @@ section                      storage group
 ``memory``                   ``memory_and_context_config``
 ``relationship``             ``relationship_config``
 ``surfing``                  ``surfing_config``
+``qzone``                    ``qzone_config``
 ==========================  =====================================
 """
 
@@ -425,7 +426,41 @@ def build_sections() -> tuple[ConfigSection, ...]:
         ),
     )
 
-    return (schedule, proactive, atmosphere, memory, relationship, surfing)
+    qzone = ConfigSection(
+        id="qzone",
+        title="空间动态",
+        icon="moments",
+        description="QQ 空间主动发说说、回复自己说说下的评论与巡访好友空间的节奏门闸。",
+        storage_group="qzone_config",
+        fields=(
+            _f("qzone_post_cooldown_minutes", "发说说冷却", "int", 360,
+               "两次主动发说说之间的最短间隔；0 = 不冷却（仍受每日上限约束）。",
+               0, 1440, "分钟"),
+            _f("qzone_post_daily_max", "每日发说说上限", "int", 2,
+               "每个角色每天最多主动发几条说说；0 = 不限制。", 0, 20, "条"),
+            _f("qzone_post_trigger_probability", "发说说触发概率", "int", 30,
+               "空闲心跳通过冷却与每日上限后，按该概率决定是否真的发一条说说；0 = 不主动发。",
+               0, 100, "%"),
+            _f("qzone_auto_reply_comments", "自动回复评论", "bool", True,
+               "自动巡检自己说说下的好友评论，读空气判定 REPLY 才回复（公开评论区，10~35 字）。"),
+            _f("qzone_auto_like_friends", "自动点赞好友", "bool", True,
+               "巡访 ★L3 / ◆L2 好友的新说说并自动点赞。"),
+            _f("qzone_auto_comment_friends", "自动评论好友", "bool", True,
+               "对适合接话的好友说说自动留一句空间评论（广告 / 纯转发只赞不评）。"),
+            _f("qzone_max_reply_rounds_per_user", "单帖往返上限", "int", 2,
+               "同一条说说下对同一个好友最多有来有回回复几轮，防止评论区无限盖楼。",
+               1, 10, "轮", True),
+            _f("qzone_roam_cooldown_minutes", "巡访好友冷却", "int", 120,
+               "两次巡访好友空间动态之间的最短间隔；0 = 不冷却。", 0, 1440, "分钟", True),
+            _f("qzone_daily_friend_comment_max", "每日评论好友上限", "int", 3,
+               "每个角色每天最多主动给好友说说留几条评论；0 = 不限制。", 0, 30, "条", True),
+            _f("qzone_interact_min_tier", "互动最低关系等级", "int", 2,
+               "允许主动点赞 / 评论好友说说（以及评论者）的最低关系等级：1=L1普通 / 2=◆L2重要熟人 / 3=★L3核心用户。",
+               1, 3, "级", True),
+        ),
+    )
+
+    return (schedule, proactive, atmosphere, memory, relationship, surfing, qzone)
 
 
 SECTIONS: tuple[ConfigSection, ...] = build_sections()
