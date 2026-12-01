@@ -109,24 +109,47 @@ class FakeHttpClient:
 
 
 class FakeOneBotClient:
-    """OneBot v11 client stand-in for ``get_login_info`` / ``get_cookies``."""
+    """OneBot v11 client stand-in for ``get_login_info`` / ``get_cookies`` / 空间扩展动作."""
 
-    def __init__(self, uin="10001", cookies="uin=o10001; skey=abc; p_skey=xyz", by_domain=None):
+    def __init__(
+        self,
+        uin="10001",
+        cookies="uin=o10001; skey=abc; p_skey=xyz",
+        by_domain=None,
+        action_results=None,
+        unsupported=(),
+        version_info=None,
+    ):
         self.uin = uin
         self.cookies = cookies
         #: Optional ``{domain: cookie}`` map (mirrors NapCat's per-domain jars).
         self.by_domain = dict(by_domain or {})
+        #: ``{action: result}`` for extension actions (send_qzone_msg ...).
+        self.action_results = dict(action_results or {})
+        #: Actions that raise "不支持的Api" like a protocol side without support.
+        self.unsupported = set(unsupported)
+        self.version_info = (
+            dict(version_info)
+            if version_info is not None
+            else {"app_name": "NapCat.Onebot", "app_version": "4.9.0", "protocol_version": "v11"}
+        )
         self.actions = []
 
     async def call_action(self, action, **params):
         self.actions.append((action, params))
+        if action in self.unsupported:
+            raise RuntimeError("不支持的Api " + action)
         if action == "get_login_info":
             return {"user_id": self.uin, "nickname": "Bot"}
+        if action == "get_version_info":
+            return dict(self.version_info)
         if action == "get_cookies":
             domain = str(params.get("domain") or "")
             if self.by_domain:
                 return {"cookies": self.by_domain.get(domain, "")}
             return {"cookies": self.cookies}
+        if action in self.action_results:
+            return self.action_results[action]
         return None
 
 
@@ -169,6 +192,20 @@ class FakeQzoneClient:
         self.reply_ok = True
         self.like_ok = True
         self.comment_ok = True
+        # OneBot 直发通道（default off so legacy tests keep using the cookie path）
+        self.onebot = {
+            "bound": True,
+            "app": "NapCat.Onebot",
+            "version": "4.9.0",
+            "uin": "10001",
+            "can_post": False,
+            "can_delete": False,
+            "verified": False,
+        }
+        self.onebot_publish_ok = False
+        self.onebot_delete_ok = False
+        self.onebot_posts = []
+        self.onebot_deleted = []
 
     async def resolve_credentials(self, soul):
         return self.credentials
@@ -228,6 +265,28 @@ class FakeQzoneClient:
 
     async def fetch_user_feeds(self, uin, limit=10, credentials=None):
         return list(self.user_feeds.get(uin, []))
+
+    # ---- OneBot 直发通道（默认关闭，保持既有用例走 Cookie 路径） ----
+    async def onebot_status(self, soul):
+        return dict(self.onebot)
+
+    async def onebot_uin(self, soul):
+        return str(self.onebot.get("uin") or "")
+
+    async def publish_via_onebot(self, soul, content, ugc_right=1):
+        if not self.onebot_publish_ok:
+            return None
+        tid = f"obtid{len(self.onebot_posts) + 1}"
+        self.onebot_posts.append({"tid": tid, "content": content})
+        self.onebot["can_post"] = True
+        return tid
+
+    async def delete_via_onebot(self, soul, tid):
+        if not self.onebot_delete_ok:
+            return False
+        self.onebot_deleted.append(tid)
+        self.onebot["can_delete"] = True
+        return True
 
     async def close(self):
         pass
@@ -416,6 +475,77 @@ class TestQzoneClientCredentials(unittest.IsolatedAsyncioTestCase):
         assert probe["ok"] is False
         assert "p_skey/skey" in probe["message"]
 
+    async def test_publish_via_onebot_returns_tid(self):
+        """NapCat send_qzone_msg：不需要任何 Cookie 即可发说说。"""
+        onebot = FakeOneBotClient(
+            action_results={"send_qzone_msg": {"tid": "qztid1"}}
+        )
+        context = SimpleNamespace(
+            platform_manager=FakePlatformManager([FakePlatformInstance("qqbot", onebot)])
+        )
+        client = QzoneClient(context=context)
+        soul = make_soul("soul_cred", bound_platforms=["qqbot"], settings={})
+        assert await client.publish_via_onebot(soul, "今晚的月亮真好看") == "qztid1"
+        sent = [params for action, params in onebot.actions if action == "send_qzone_msg"]
+        assert sent and sent[0]["content"] == "今晚的月亮真好看"
+        assert sent[0]["ugc_right"] == 1
+        # Capability learned from the real call -> status reports it.
+        status = await client.onebot_status(soul)
+        assert status["bound"] is True
+        assert status["can_post"] is True
+        assert status["app"] == "NapCat.Onebot"
+
+    async def test_publish_via_onebot_unsupported_marks_capability_false(self):
+        onebot = FakeOneBotClient(unsupported={"send_qzone_msg"})
+        context = SimpleNamespace(
+            platform_manager=FakePlatformManager([FakePlatformInstance("qqbot", onebot)])
+        )
+        client = QzoneClient(context=context)
+        soul = make_soul("soul_cred", bound_platforms=["qqbot"], settings={})
+        assert await client.publish_via_onebot(soul, "hi") is None
+        status = await client.onebot_status(soul)
+        assert status["bound"] is True
+        assert status["can_post"] is False
+        assert status["verified"] is True
+
+    async def test_onebot_status_non_napcat_is_unknown(self):
+        onebot = FakeOneBotClient(
+            version_info={"app_name": "Lagrange.OneBot", "app_version": "1.2.3"}
+        )
+        context = SimpleNamespace(
+            platform_manager=FakePlatformManager([FakePlatformInstance("qqbot", onebot)])
+        )
+        client = QzoneClient(context=context)
+        soul = make_soul("soul_cred", bound_platforms=["qqbot"], settings={})
+        status = await client.onebot_status(soul)
+        assert status["bound"] is True
+        # Unknown until the first real call -> caller tries once then falls back.
+        assert status["can_post"] is None and status["can_delete"] is None
+        assert status["uin"] == "10001"
+
+    async def test_delete_via_onebot(self):
+        onebot = FakeOneBotClient(action_results={"delete_qzone_msg": None})
+        context = SimpleNamespace(
+            platform_manager=FakePlatformManager([FakePlatformInstance("qqbot", onebot)])
+        )
+        client = QzoneClient(context=context)
+        soul = make_soul("soul_cred", bound_platforms=["qqbot"], settings={})
+        assert await client.delete_via_onebot(soul, "qztid1") is True
+        assert ("delete_qzone_msg", {"tid": "qztid1"}) in onebot.actions
+        assert (await client.onebot_status(soul))["can_delete"] is True
+        # Unsupported implementations degrade to False instead of raising.
+        onebot2 = FakeOneBotClient(unsupported={"delete_qzone_msg"})
+        client2 = QzoneClient(
+            context=SimpleNamespace(
+                platform_manager=FakePlatformManager(
+                    [FakePlatformInstance("qqbot", onebot2)]
+                )
+            )
+        )
+        soul2 = make_soul("soul_cred", bound_platforms=["qqbot"], settings={})
+        assert await client2.delete_via_onebot(soul2, "qztid1") is False
+        assert (await client2.onebot_status(soul2))["can_delete"] is False
+
     async def test_no_credentials_reports_error(self):
         client = QzoneClient(context=SimpleNamespace(platform_manager=None))
         soul = make_soul("soul_cred")
@@ -517,6 +647,24 @@ class TestQzoneClientProtocol(unittest.IsolatedAsyncioTestCase):
             await client.reply_or_comment_post("10001", "tid1", "x", credentials=credentials)
             is False
         )
+
+    async def test_session_expired_flag_from_minus_3000(self):
+        client, _http, credentials = self.build(
+            [FakeResponse('{"code":-3000,"message":"请先登录空间"}')]
+        )
+        assert await client.publish_emotion("x", credentials) is None
+        soul = make_soul(
+            "soul_cred",
+            settings={"qzone_cookie": "uin=o10001; p_skey=xyz", "qzone_uin": "10001"},
+        )
+        probe = await client.probe(soul)
+        assert probe["session_expired"] is True
+        assert probe.get("warning") is True
+        assert "-3000" in probe["message"]
+        # A successful call clears the flag.
+        client, _http, credentials = self.build([FakeResponse('{"code":0}')])
+        await client.publish_emotion("x", credentials)
+        assert client._session_expired == {}
 
     async def test_like_post(self):
         client, http, credentials = self.build([FakeResponse('{"code":0}')])
@@ -859,6 +1007,64 @@ class TestQzonePublishGates(QzonePipelineTestBase):
             soul, run=make_run(), current_slot=busy_slot
         )
         assert stats.get("skipped") is True
+
+    async def test_publish_via_onebot_without_cookie(self):
+        plugin, _api = await self.build()
+        pipeline = plugin.qzone_pipeline
+        soul = await self.soul()
+        plugin.qzone_pipeline.client.credentials = QzoneCredentials()  # 无 Cookie
+        self.fake_client.onebot_publish_ok = True
+        self.fake_client.onebot["can_post"] = True
+        result = await pipeline.publish_post(soul, "今晚的月亮真好看", source_type="MANUAL")
+        assert result["ok"] is True, result
+        assert result["via"] == "onebot"
+        assert self.fake_client.onebot_posts[0]["content"] == "今晚的月亮真好看"
+        rows = await self.db.fetchall(
+            "SELECT * FROM qzone_posts WHERE soul_id = ?", ("soul_qz",)
+        )
+        assert len(rows) == 1 and rows[0]["author_uin"] == "10001"
+
+    async def test_publish_falls_back_to_cookie_when_onebot_unsupported(self):
+        plugin, _api = await self.build()
+        pipeline = plugin.qzone_pipeline
+        soul = await self.soul()
+        self.fake_client.onebot_publish_ok = False
+        self.fake_client.onebot["can_post"] = False
+        result = await pipeline.publish_post(soul, "走 Cookie 通道的说说")
+        assert result["ok"] is True
+        assert result["via"] == "cookie"
+        assert self.fake_client.published[0]["content"] == "走 Cookie 通道的说说"
+
+    async def test_delete_via_onebot_when_available(self):
+        plugin, _api = await self.build()
+        pipeline = plugin.qzone_pipeline
+        soul = await self.soul()
+        self.fake_client.onebot_publish_ok = True
+        self.fake_client.onebot["can_post"] = True
+        result = await pipeline.publish_post(soul, "待删除的说说")
+        self.fake_client.onebot_delete_ok = True
+        self.fake_client.onebot["can_delete"] = True
+        deleted = await pipeline.delete_post(soul, result["tid"])
+        assert deleted["ok"] is True
+        assert deleted["remote_deleted"] is True
+        assert deleted["via"] == "onebot"
+        assert self.fake_client.onebot_deleted == [result["tid"]]
+
+    async def test_run_idle_cycle_publishes_via_onebot_without_cookie(self):
+        plugin, _api = await self.build()
+        pipeline = plugin.qzone_pipeline
+        soul = await self.soul()
+        pipeline.client.credentials = QzoneCredentials()
+        self.fake_client.onebot_publish_ok = True
+        self.fake_client.onebot["can_post"] = True
+        plugin.config["qzone_config"]["qzone_post_trigger_probability"] = 100
+        stats = await pipeline.run_idle_cycle(
+            soul, run=make_run(), current_slot=make_slot(state=BotState.IDLE, action_type="IDLE_ROAM")
+        )
+        assert stats["ok"] is True
+        assert stats["posted"] == 1
+        # 评论巡检被跳过（没有 Cookie），但发布成功。
+        assert stats["replied"] == 0
 
     async def test_delete_post(self):
         plugin, _api = await self.build()
@@ -1230,6 +1436,19 @@ class TestQzoneWebApi(QzonePipelineTestBase):
         assert status["credentials"]["ready"] is False
         assert status["can_publish"] is False
         assert "凭证" in status["publish_blocked_reason"]
+
+    async def test_status_reports_onebot_channel(self):
+        plugin, api = await self.build()
+        plugin.qzone_pipeline.client.credentials = QzoneCredentials()
+        self.fake_client.onebot["can_post"] = True
+        response = await self.call(
+            "GET", api.api_qzone_list_and_trigger, query={"soul_id": "soul_qz"}
+        )
+        status = response["data"]["status"]
+        assert status["onebot"]["can_post"] is True
+        assert status["publish_channel"] == "onebot"
+        assert status["can_publish"] is True
+        assert status["patrol_available"] is False
 
     async def test_toggle_and_save_credentials(self):
         plugin, api = await self.build()

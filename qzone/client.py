@@ -144,6 +144,23 @@ def merge_cookies(*cookies: str) -> str:
     return "; ".join(f"{key}={merged[key]}" for key in order)
 
 
+#: OneBot 协议端对「未实现的扩展动作」返回的错误特征（NapCat: retcode 1404）。
+_UNSUPPORTED_ACTION_MARKERS = (
+    "不支持的api",
+    "不支持的 api",
+    "unsupported",
+    "not implemented",
+    "1404",
+    "apinotavailable",
+)
+
+
+def is_unsupported_action_error(error: Any) -> bool:
+    """Whether a OneBot ``call_action`` failure means "action not implemented"."""
+    text = str(error or "").lower()
+    return any(marker in text for marker in _UNSUPPORTED_ACTION_MARKERS)
+
+
 def parse_jsonp(text: Any) -> Any:
     """Parse a Qzone response body (plain JSON or ``_Callback({...})`` JSONP).
 
@@ -318,6 +335,15 @@ class QzoneClient:
         #: In-memory cache of warmed-up sessions: ``cookie_hash -> (ts, credentials)``.
         self._warm_cache: dict[str, tuple[float, QzoneCredentials]] = {}
         self._warm_cache_ttl = 600.0
+        #: Per-platform Qzone extension action support: ``platform_key -> {send, delete}``
+        #: (``True`` supported / ``False`` unsupported / absent = unknown yet).
+        self._qzone_action_caps: dict[str, dict[str, bool]] = {}
+        #: ``platform_key -> uin`` (from ``get_login_info``, cleared on reload).
+        self._login_uin_cache: dict[str, str] = {}
+        #: ``platform_key -> (ts, version info dict)``.
+        self._onebot_info_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        #: ``uin -> last -3000 timestamp`` (space session expired / invalidated).
+        self._session_expired: dict[str, float] = {}
 
     # ==================================================================
     # HTTP 基础设施
@@ -410,10 +436,33 @@ class QzoneClient:
                 text = text()
             if inspect.isawaitable(text):  # pragma: no cover
                 text = await text
-            return parse_jsonp(text)
+            data = parse_jsonp(text)
+            self._note_session_state(credentials, data)
+            return data
         except Exception as exc:  # noqa: BLE001 - network failure must never crash
             logger.debug(f"[OnlyYou] qzone request failed ({url}): {exc}")
             return None
+
+    def _note_session_state(self, credentials: QzoneCredentials, data: Any) -> None:
+        """Track Qzone ``-3000`` (session expired / needs refresh) per uin."""
+        uin = normalize_uin(getattr(credentials, "uin", ""))
+        if not uin or not isinstance(data, dict):
+            return
+        code = data.get("code")
+        if code is None:
+            return
+        try:
+            value = int(code)
+        except (TypeError, ValueError):
+            return
+        if value == -3000:
+            self._session_expired[uin] = time.time()
+            logger.warning(
+                "[OnlyYou] qzone returned -3000 (请先登录空间): the space Cookie may be "
+                "expired; refresh it on Pages「动态」→备用凭证"
+            )
+        elif value in (0, 1000):
+            self._session_expired.pop(uin, None)
 
     async def close(self) -> None:
         """Close the owned HTTP client (injected clients are left alone)."""
@@ -491,10 +540,17 @@ class QzoneClient:
         return preferred
 
     @staticmethod
-    async def _call_action(client: Any, action: str, **params: Any) -> Any:
-        """Call a OneBot action across the aiocqhttp client shapes."""
+    async def _call_action_checked(
+        client: Any, action: str, **params: Any
+    ) -> tuple[bool, Any, str]:
+        """Call a OneBot action, surfacing ``(ok, result, error_text)``.
+
+        Unlike :meth:`_call_action` this keeps the failure reason so callers can
+        tell "action not implemented" from "network hiccup" and fall back
+        accordingly.
+        """
         if client is None:
-            return None
+            return False, None, "no onebot client"
         candidates = [client, getattr(client, "api", None), getattr(client, "bot", None)]
         for candidate in candidates:
             if candidate is None:
@@ -506,11 +562,23 @@ class QzoneClient:
                 result = caller(action, **params)
                 if inspect.isawaitable(result):
                     result = await result
-                return result
-            except Exception as exc:  # noqa: BLE001 - unsupported action degrades
-                logger.debug(f"[OnlyYou] qzone OneBot action {action} failed: {exc}")
-                return None
-        return None
+                return True, result, ""
+            except Exception as exc:  # noqa: BLE001 - keep the reason for fallback
+                retcode = getattr(exc, "retcode", None)
+                text = str(exc) or exc.__class__.__name__
+                if retcode is not None:
+                    text = f"retcode={retcode} {text}"
+                logger.debug(f"[OnlyYou] qzone OneBot action {action} failed: {text}")
+                return False, None, text
+        return False, None, "no call_action on client"
+
+    @staticmethod
+    async def _call_action(client: Any, action: str, **params: Any) -> Any:
+        """Call a OneBot action across the aiocqhttp client shapes."""
+        ok, result, _error = await QzoneClient._call_action_checked(
+            client, action, **params
+        )
+        return result if ok else None
 
     async def _auto_credentials(self, soul: Any) -> QzoneCredentials:
         """Resolve live credentials through the bound OneBot instance.
@@ -691,6 +759,13 @@ class QzoneClient:
             if not credentials.has_p_skey:
                 payload["message"] += "；⚠️ 缺少 p_skey，写入类接口可能返回 -3000"
                 payload["warning"] = True
+            elif self._session_expired.get(normalize_uin(credentials.uin)):
+                payload["message"] += (
+                    "；⚠️ 最近一次空间请求返回 -3000（请先登录空间），"
+                    "Cookie 可能已过期，请更新备用 Cookie"
+                )
+                payload["warning"] = True
+                payload["session_expired"] = True
         elif credentials.cookie and not credentials.gtk:
             payload["message"] = (
                 credentials.error
@@ -699,6 +774,150 @@ class QzoneClient:
         else:
             payload["message"] = credentials.error or "未能获取 QQ 空间凭证"
         return payload
+
+    # ==================================================================
+    # OneBot 扩展动作（NapCat：QQ 空间直发 / 删除，免 Cookie）
+    #
+    # NapCat 内部用 ``getQzoneAuth()``（NTQQ 的 skey + getPSkey('qzone.qq.com')）
+    # 拿到了空间凭证，并把它封装成 ``send_qzone_msg`` / ``delete_qzone_msg``
+    # 两个 OneBot 动作；但 ``get_cookies`` 只读客户端 Cookie 罐，拿不到 p_skey。
+    # 因此外部插件「发 / 删」可以完全绕开 Cookie，只有评论巡检 / 点赞 / 好友动态
+    # 这类 NapCat 没有暴露动作的能力才需要浏览器 Cookie。
+    # ==================================================================
+    def _platform_key(self, soul: Any) -> str:
+        ids = self._bound_platform_ids(soul)
+        return ",".join(ids) if ids else "__unbound__"
+
+    async def onebot_uin(self, soul: Any) -> str:
+        """Bot 的 QQ 号（``get_login_info``，按平台实例缓存）。"""
+        key = self._platform_key(soul)
+        cached = self._login_uin_cache.get(key)
+        if cached:
+            return cached
+        client = await self._find_bot_client(soul)
+        if client is None:
+            return ""
+        ok, result, _error = await self._call_action_checked(client, "get_login_info")
+        uin = normalize_uin(
+            (result or {}).get("user_id") if ok and isinstance(result, dict) else ""
+        )
+        if uin:
+            self._login_uin_cache[key] = uin
+        return uin
+
+    async def onebot_version(self, soul: Any) -> dict[str, Any]:
+        """``get_version_info`` of the bound protocol side (cached 60s)."""
+        key = self._platform_key(soul)
+        cached = self._onebot_info_cache.get(key)
+        if cached and (time.time() - cached[0]) <= 60.0:
+            return dict(cached[1])
+        client = await self._find_bot_client(soul)
+        if client is None:
+            return {}
+        ok, result, _error = await self._call_action_checked(client, "get_version_info")
+        info = dict(result) if ok and isinstance(result, dict) else {}
+        self._onebot_info_cache[key] = (time.time(), info)
+        return dict(info)
+
+    def _record_qzone_cap(self, soul: Any, kind: str, supported: bool) -> None:
+        caps = self._qzone_action_caps.setdefault(self._platform_key(soul), {})
+        caps[str(kind)] = bool(supported)
+
+    async def onebot_status(self, soul: Any) -> dict[str, Any]:
+        """Whether the bound protocol side can post/delete Qzone items.
+
+        ``can_post`` / ``can_delete`` are ``True`` / ``False`` / ``None`` (unknown
+        until the first real call). NapCat is assumed capable up front because the
+        extension actions ship with it; every other implementation stays ``None``
+        so the caller tries once and falls back on "unsupported action".
+        """
+        client = await self._find_bot_client(soul)
+        if client is None:
+            return {
+                "bound": False,
+                "app": "",
+                "version": "",
+                "uin": "",
+                "can_post": False,
+                "can_delete": False,
+                "verified": False,
+            }
+        info = await self.onebot_version(soul)
+        app = _clean_text(info.get("app_name"), 60)
+        version = _clean_text(info.get("app_version"), 60)
+        caps = self._qzone_action_caps.get(self._platform_key(soul), {})
+        assumed = "napcat" in app.lower()
+
+        def _cap(kind: str) -> Optional[bool]:
+            if kind in caps:
+                return bool(caps[kind])
+            return True if assumed else None
+
+        return {
+            "bound": True,
+            "app": app,
+            "version": version,
+            "uin": await self.onebot_uin(soul),
+            "can_post": _cap("send"),
+            "can_delete": _cap("delete"),
+            "verified": bool(caps),
+        }
+
+    async def publish_via_onebot(
+        self, soul: Any, content: str, ugc_right: int = 1
+    ) -> Optional[str]:
+        """Publish through NapCat's ``send_qzone_msg``; returns the ``tid``."""
+        text = _clean_text(content, MAX_CONTENT_CHARS)
+        if not text:
+            return None
+        client = await self._find_bot_client(soul)
+        if client is None:
+            return None
+        ok, result, error = await self._call_action_checked(
+            client, "send_qzone_msg", content=text, ugc_right=int(ugc_right or 1)
+        )
+        if not ok:
+            if is_unsupported_action_error(error):
+                self._record_qzone_cap(soul, "send", False)
+                logger.info(
+                    "[OnlyYou] qzone send_qzone_msg unsupported by the protocol side; "
+                    "falling back to cookie auth"
+                )
+            else:
+                logger.info(f"[OnlyYou] qzone send_qzone_msg failed: {error}")
+            return None
+        self._record_qzone_cap(soul, "send", True)
+        tid = _clean_text(
+            (result or {}).get("tid") if isinstance(result, dict) else "", 80
+        )
+        if not tid:
+            logger.info("[OnlyYou] qzone send_qzone_msg returned no tid")
+            return None
+        return tid
+
+    async def delete_via_onebot(self, soul: Any, tid: str) -> bool:
+        """Delete through NapCat's ``delete_qzone_msg`` (``data`` is null on success)."""
+        post_id = _clean_text(tid, 80)
+        if not post_id:
+            return False
+        client = await self._find_bot_client(soul)
+        if client is None:
+            return False
+        ok, _result, error = await self._call_action_checked(
+            client, "delete_qzone_msg", tid=post_id
+        )
+        if not ok:
+            if is_unsupported_action_error(error):
+                self._record_qzone_cap(soul, "delete", False)
+                logger.info(
+                    "[OnlyYou] qzone delete_qzone_msg unsupported by the protocol side; "
+                    "falling back to cookie auth"
+                )
+            else:
+                logger.info(f"[OnlyYou] qzone delete_qzone_msg failed: {error}")
+            return False
+        self._record_qzone_cap(soul, "delete", True)
+        return True
 
     # ==================================================================
     # 发说说 / 删说说
@@ -1066,6 +1285,7 @@ __all__ = [
     "QzoneCredentials",
     "QzoneFeedItem",
     "compute_gtk",
+    "is_unsupported_action_error",
     "cookie_has_key",
     "merge_cookies",
     "extract_uin_from_cookie",

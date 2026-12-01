@@ -115,6 +115,17 @@
     return (S.status && S.status.credentials) || {};
   }
 
+  function onebot() {
+    return (S.status && S.status.onebot) || {};
+  }
+
+  function channelLabel() {
+    var channel = (S.status && S.status.publish_channel) || "";
+    if (channel === "onebot") return "协议端直发";
+    if (channel === "cookie") return "Web Cookie";
+    return "未就绪";
+  }
+
   function statusCardHtml() {
     var on = S.enabled !== false;
     var cred = credentials();
@@ -160,6 +171,12 @@
           esc(cred.source === "auto" ? "协议端自动" : "手动备用 Cookie") +
           "</span>"
         : "") +
+      (onebot().can_post === true
+        ? '<span class="tag tag-primary" data-tip="NapCat send_qzone_msg：发表 / 删除说说走协议端，不需要 Cookie">' +
+          icon("zap", 11) +
+          " 协议端直发" +
+          "</span>"
+        : "") +
       "</div>" +
       '<div class="row wrap" style="gap:6px">' +
       '<button class="btn btn-outline btn-sm" type="button" data-action="test-connection">' +
@@ -199,6 +216,9 @@
       '<span class="tag">互动 ' +
       esc(num(counts.interactions, 0)) +
       " 次</span>" +
+      '<span class="tag" data-tip="发表说说当前走的通道">通道 ' +
+      esc(channelLabel()) +
+      "</span>" +
       (S.status && S.status.can_publish === false
         ? '<span class="tag tag-muted" data-tip="' +
           esc(S.status.publish_blocked_reason || "") +
@@ -466,6 +486,11 @@
       "</div></div>" +
       (cred.ready
         ? ""
+        : onebot().can_post === true
+        ? '<div class="card moment-banner"><div class="card-body tight"><div class="row" style="gap:8px">' +
+          icon("info", 14) +
+          "<span class=\"text-xs\">发表 / 删除说说由协议端直接完成（免 Cookie）。回复评论、点赞好友与巡访好友动态仍需要一份浏览器 Cookie，可在下方「备用凭证」填写。</span>" +
+          "</div></div></div>"
         : '<div class="card moment-banner"><div class="card-body tight"><div class="row" style="gap:8px">' +
           icon("alert", 14) +
           "<span class=\"text-xs\">尚未获取到 QQ 空间凭证：请先在「机器人接口」页把该角色绑定到 aiocqhttp 机器人，或在下方填写备用 Cookie。</span>" +
@@ -708,7 +733,10 @@
       if (data && data.status) S.status = data.status;
       S.draftText = "";
       S.draftFallback = false;
-      app.toast((data && data.message) || "已发布到 QQ 空间");
+      var via = (data && data.via) || "";
+      app.toast(
+        (data && data.message) || "已发布到 QQ 空间" + (via === "onebot" ? "（协议端直发）" : "")
+      );
     } catch (err) {
       if (S.destroyed) return;
       app.toast("发布失败：" + (err.message || err), true);
@@ -739,7 +767,8 @@
           if (data && Array.isArray(data.posts)) S.posts = data.posts;
           paint();
           app.toast(
-            (data && data.message) || "已删除说说",
+            (data && data.message) ||
+              ((data && data.via === "onebot" ? "已通过协议端删除说说" : "已删除说说")),
             data && data.remote_deleted === false
           );
         }

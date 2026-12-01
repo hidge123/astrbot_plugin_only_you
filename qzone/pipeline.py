@@ -855,19 +855,46 @@ class QzonePipeline:
             allowed, reason, _info = await self.publish_gate(soul_id, now_ts)
             if not allowed:
                 return {"ok": False, "skipped": True, "message": reason}
-        if credentials is None:
-            credentials = await self.client.resolve_credentials(soul)
-        if credentials is None or not credentials.ready:
-            return {
-                "ok": False,
-                "message": (credentials.error if credentials else "") or "未获取到 QQ 空间凭证",
-            }
-        tid = await self.client.publish_emotion(text, credentials)
+        # ---- 通道一：协议端直发（NapCat send_qzone_msg，免 Cookie） ----
+        tid = ""
+        via = ""
+        author_uin = ""
+        onebot = {"bound": False, "can_post": False}
+        try:
+            onebot = await self.client.onebot_status(soul)
+        except Exception as exc:  # noqa: BLE001 - discovery is best effort
+            logger.debug(f"[OnlyYou] qzone onebot status failed: {exc}")
+        if onebot.get("can_post") is not False:
+            onebot_tid = await self.client.publish_via_onebot(soul, text)
+            if onebot_tid:
+                tid = onebot_tid
+                via = "onebot"
+                author_uin = _clean_text(onebot.get("uin"), 40) or await self.client.onebot_uin(soul)
+                logger.info("[OnlyYou] Qzone post published via OneBot send_qzone_msg")
+        # ---- 通道二：Web Cookie 回退 ----
         if not tid:
-            return {"ok": False, "message": "发布到 QQ 空间失败（接口未返回 tid）"}
+            if credentials is None:
+                credentials = await self.client.resolve_credentials(soul)
+            if credentials is not None and credentials.ready:
+                tid = await self.client.publish_emotion(text, credentials) or ""
+                if tid:
+                    via = "cookie"
+                    author_uin = credentials.uin
+            if not tid:
+                if onebot.get("bound") and onebot.get("can_post") is False:
+                    message = (
+                        "发布失败：协议端不支持空间直发，且未获取到可用的 QQ 空间凭证"
+                        f"（{(credentials.error if credentials else '') or '未配置'}）"
+                    )
+                else:
+                    message = (
+                        (credentials.error if credentials else "")
+                        or "发布到 QQ 空间失败（协议端与 Cookie 均不可用）"
+                    )
+                return {"ok": False, "message": message}
         source = _clean_text(source_type, 40).upper() or "MANUAL"
         await self._insert_post(
-            soul_id, tid, credentials.uin, True, source, text, int(now_ts)
+            soul_id, tid, author_uin, True, source, text, int(now_ts)
         )
         try:
             self.session_buffer.record_qzone_event(
@@ -893,10 +920,15 @@ class QzonePipeline:
         return {
             "ok": True,
             "tid": tid,
+            "via": via,
             "source_type": source,
             "source_label": _SOURCE_LABELS.get(source, source),
             "content": text,
-            "message": "已发布到 QQ 空间",
+            "message": (
+                "已通过协议端直发到 QQ 空间"
+                if via == "onebot"
+                else "已发布到 QQ 空间"
+            ),
         }
 
     async def delete_post(
@@ -917,10 +949,26 @@ class QzonePipeline:
         if row is None:
             return {"ok": False, "message": "本地记录里没有这条说说"}
         remote_deleted = False
-        if credentials is None:
-            credentials = await self.client.resolve_credentials(soul)
-        if credentials is not None and credentials.ready:
-            remote_deleted = await self.client.delete_emotion(post_id, credentials)
+        via = ""
+        # ---- 通道一：协议端直删（NapCat delete_qzone_msg，免 Cookie） ----
+        onebot = {"bound": False, "can_delete": False}
+        try:
+            onebot = await self.client.onebot_status(soul)
+        except Exception as exc:  # noqa: BLE001 - discovery is best effort
+            logger.debug(f"[OnlyYou] qzone onebot status failed: {exc}")
+        if onebot.get("can_delete") is not False:
+            if await self.client.delete_via_onebot(soul, post_id):
+                remote_deleted = True
+                via = "onebot"
+                logger.info("[OnlyYou] Qzone post deleted via OneBot delete_qzone_msg")
+        # ---- 通道二：Web Cookie 回退 ----
+        if not remote_deleted:
+            if credentials is None:
+                credentials = await self.client.resolve_credentials(soul)
+            if credentials is not None and credentials.ready:
+                if await self.client.delete_emotion(post_id, credentials):
+                    remote_deleted = True
+                    via = "cookie"
         await self.db.execute(
             "DELETE FROM qzone_posts WHERE soul_id = ? AND tid = ?", (soul_id, post_id)
         )
@@ -932,10 +980,22 @@ class QzonePipeline:
             self.session_buffer.remove_qzone_event(soul_id, post_id)
         except Exception:  # noqa: BLE001 - best effort
             pass
-        message = "已删除说说与本地记录"
-        if not remote_deleted:
-            message += "（线上删除未确认：凭证失效或接口拒绝，可在空间手动删除）"
-        return {"ok": True, "tid": post_id, "remote_deleted": remote_deleted, "message": message}
+        if via == "onebot":
+            message = "已通过协议端删除说说与本地记录"
+        elif remote_deleted:
+            message = "已删除说说与本地记录"
+        else:
+            message = (
+                "已删除本地记录（线上删除未确认：协议端与 Cookie 均不可用，"
+                "可在空间手动删除）"
+            )
+        return {
+            "ok": True,
+            "tid": post_id,
+            "remote_deleted": remote_deleted,
+            "via": via,
+            "message": message,
+        }
 
     # ==================================================================
     # 巡检一：回复自己说说下的新评论
@@ -1525,14 +1585,23 @@ class QzonePipeline:
             return stats
         now_ts = float(now if now is not None else time.time())
         credentials = await self.client.resolve_credentials(soul)
-        if credentials is None or not credentials.ready:
+        cred_ready = bool(credentials is not None and credentials.ready)
+        try:
+            onebot = await self.client.onebot_status(soul)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[OnlyYou] qzone onebot status failed: {exc}")
+            onebot = {"bound": False, "can_post": False}
+        onebot_post = bool(onebot.get("can_post"))
+        # 评论巡检 / 好友互动只能走 Web Cookie；没有 Cookie 但协议端可直发时，
+        # 仍然允许「发说说」这一条链路继续跑下去。
+        if not cred_ready and not onebot_post:
             stats.update(
                 ok=False,
                 message=(credentials.error if credentials else "") or "未获取到 QQ 空间凭证",
             )
             return stats
         try:
-            if self.auto_reply_comments:
+            if self.auto_reply_comments and cred_ready:
                 reply_stats = await self.check_and_reply_own_post_comments(
                     soul, credentials=credentials, now=now_ts
                 )
@@ -1541,7 +1610,7 @@ class QzonePipeline:
         except Exception as exc:  # noqa: BLE001 - patrol must never break the tick
             logger.warning(f"[OnlyYou] Qzone own-post patrol failed: {exc}")
         try:
-            if self.auto_like_friends or self.auto_comment_friends:
+            if (self.auto_like_friends or self.auto_comment_friends) and cred_ready:
                 roam_stats = await self.roam_and_interact_friend_feeds(
                     soul, credentials=credentials, now=now_ts
                 )
@@ -1576,7 +1645,7 @@ class QzonePipeline:
                         source_type=draft["source_type"],
                         run=run,
                         current_slot=current_slot,
-                        credentials=credentials,
+                        credentials=credentials if cred_ready else None,
                         force=True,
                         now=now_ts,
                     )
@@ -1602,14 +1671,23 @@ class QzonePipeline:
         now_ts = float(now if now is not None else time.time())
         soul_id = self._soul_id(soul)
         probe = await self.client.probe(soul)
+        try:
+            onebot = await self.client.onebot_status(soul)
+        except Exception as exc:  # noqa: BLE001 - status must never fail
+            logger.debug(f"[OnlyYou] qzone onebot status failed: {exc}")
+            onebot = {"bound": False, "can_post": False, "can_delete": False}
         allowed, reason, gate_info = await self.publish_gate(soul_id, now_ts)
-        # "Can publish" is only true when both the rhythm gates and the space
-        # credentials are ready; otherwise the Pages / command would claim a
-        # publish is possible and then fail on the API call.
+        # "Can publish" needs the rhythm gates AND at least one working channel:
+        # the protocol side's extension action (NapCat, no cookie) or the Web
+        # cookie. Comments / likes still require the cookie.
         cred_ready = bool(probe.get("ready"))
-        can_publish = bool(allowed and cred_ready)
-        blocked_reason = reason
-        if not cred_ready:
+        onebot_post = bool(onebot.get("can_post"))
+        can_publish = bool(allowed and (cred_ready or onebot_post))
+        if not allowed:
+            blocked_reason = reason
+        elif cred_ready or onebot_post:
+            blocked_reason = ""
+        else:
             blocked_reason = probe.get("message") or "未获取到 QQ 空间凭证"
         try:
             posts_total = _as_int(
@@ -1647,7 +1725,12 @@ class QzonePipeline:
             "soul_id": soul_id,
             "enabled": self.is_enabled(soul),
             "credentials": probe,
+            "onebot": onebot,
             "can_publish": can_publish,
+            "publish_channel": (
+                "onebot" if onebot_post else ("cookie" if cred_ready else "")
+            ),
+            "patrol_available": cred_ready,
             "publish_blocked_reason": blocked_reason,
             "gates": gate_info,
             "switches": {

@@ -4376,6 +4376,22 @@ class OnlyYouPlugin(Star):
                     + " / 评论好友 "
                     + ("开" if switches.get("auto_comment_friends") else "关")
                 )
+                onebot = status.get("onebot") or {}
+                channel = str(status.get("publish_channel") or "")
+                if channel == "onebot":
+                    lines.append(
+                        "• 发布通道：协议端直发"
+                        f"（{onebot.get('app') or 'OneBot'} {onebot.get('version') or ''}，发/删免 Cookie）"
+                    )
+                elif channel == "cookie":
+                    lines.append("• 发布通道：Web Cookie（备用凭证）")
+                elif onebot.get("bound"):
+                    lines.append(
+                        "• 发布通道：协议端直发待验证"
+                        f"（{onebot.get('app') or 'OneBot'}）；评论巡检仍需要 Cookie"
+                    )
+                else:
+                    lines.append("• 发布通道：未绑定 OneBot 协议端，且没有可用 Cookie")
                 if status.get("can_publish"):
                     lines.append("• 当前可自动发说说：✅（冷却与每日上限均已通过）")
                 else:

@@ -3362,8 +3362,15 @@ class OnlyYouWebAPI:
 
             if action == "test_connection":
                 probe = await pipeline.client.probe(soul)
+                try:
+                    onebot = await pipeline.client.onebot_status(soul)
+                except Exception:  # noqa: BLE001 - status must stay best effort
+                    onebot = {"bound": False, "can_post": False}
+                message = probe.get("message") or "连接测试完成"
+                if not probe.get("ready") and onebot.get("can_post"):
+                    message += "；协议端支持空间直发（发 / 删免 Cookie）"
                 return ok_response(
-                    {"credentials": probe}, message=probe.get("message") or "连接测试完成"
+                    {"credentials": probe, "onebot": onebot}, message=message
                 )
 
             if action == "draft":
@@ -3396,6 +3403,7 @@ class OnlyYouWebAPI:
                 return ok_response(
                     {
                         "tid": result.get("tid"),
+                        "via": result.get("via", ""),
                         "content": result.get("content"),
                         "source_type": result.get("source_type"),
                         "posts": posts,
@@ -3416,6 +3424,7 @@ class OnlyYouWebAPI:
                     {
                         "tid": tid,
                         "remote_deleted": bool(result.get("remote_deleted")),
+                        "via": result.get("via", ""),
                         "posts": posts,
                     },
                     message=str(result.get("message") or "已删除"),

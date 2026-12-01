@@ -514,7 +514,9 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 
 **巡访 ★L3 / ◆L2 好友**：独立冷却 `qzone_roam_cooldown_minutes`（120）+ 每日评论上限 `qzone_daily_friend_comment_max`（3）；只处理最近 **12 小时**、`tier >= qzone_interact_min_tier`（默认 2）且 `proactive_enabled=true` 的好友新说说；默认点赞，模型判断适合接话才留评论（广告 / 纯转发只赞不评）。好友 `uin` 通过 `platform_ids` 的 `platform:native_uid` 反查。
 
-**鉴权**：优先通过角色绑定的 `aiocqhttp` 实例 `get_login_info` + `get_cookies` 取实时 Cookie；按 `qzone.qq.com` → `user.qzone.qq.com` → `qq.com` → 全局的顺序分别取值并**合并**（NapCat 常把 `p_skey`/`skey` 放在 `qq.com` 罐里，而 `qzonetoken` 在 `qzone.qq.com`），先出现的非空键胜出；协议端不支持时回退 `settings.qzone_cookie` / `settings.qzone_uin`。状态接口只暴露 `uin` / `ready` / `cookie_present` / `gtk_present` / `has_skey` / `has_p_skey` 等布尔诊断，**绝不返回 Cookie 值**。`g_tk` 由 `p_skey`（缺省 `skey`）按 `hash=5381; hash += (hash<<5)+ord(c); hash & 0x7fffffff` 计算。所有协议方法超时 + 异常降级（返回 `None` / `False` / 空列表），绝不抛出。
+**发表 / 删除通道（v2.15 升级）**：**优先走协议端扩展动作**（NapCat 的 `send_qzone_msg` → `{tid}`、`delete_qzone_msg`），完全不需要 Cookie；`QzoneClient.onebot_status()` 按平台实例缓存能力（`can_post` / `can_delete` = `True` / `False` / `None` 未验证），NapCat 直接视为可用，其它协议端先尝试一次、遇到 `不支持的Api`（retcode 1404）就标记不可用并回退 Cookie。评论巡检 / 回复 / 点赞 / 好友动态仍只能走 Web Cookie（NapCat 未暴露这些动作），因此「能发不能巡检」是合法的中间状态：`status.publish_channel = onebot|cookie|""`、`status.patrol_available = credentials.ready`，心跳在没有 Cookie 时跳过巡检但保留发说说。
+
+**鉴权（Cookie 回退通道）**：优先通过角色绑定的 `aiocqhttp` 实例 `get_login_info` + `get_cookies` 取实时 Cookie；按 `qzone.qq.com` → `user.qzone.qq.com` → `qq.com` → 全局的顺序分别取值并**合并**（NapCat 常把 `p_skey`/`skey` 放在 `qq.com` 罐里，而 `qzonetoken` 在 `qzone.qq.com`），先出现的非空键胜出；协议端不支持时回退 `settings.qzone_cookie` / `settings.qzone_uin`。状态接口只暴露 `uin` / `ready` / `cookie_present` / `gtk_present` / `has_skey` / `has_p_skey` 等布尔诊断，**绝不返回 Cookie 值**。`g_tk` 由 `p_skey`（缺省 `skey`）按 `hash=5381; hash += (hash<<5)+ord(c); hash & 0x7fffffff` 计算。所有协议方法超时 + 异常降级（返回 `None` / `False` / 空列表），绝不抛出。
 
 ---
 
@@ -598,7 +600,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 
 控制台 `views/console/` 为无构建 classic script：`index.html` + `style.css` + `app.js`（bridge / hash 路由 / `isDirty` 守卫）+ `icons.js` + `charts.js` + 10 个 `page-*.js` + `mock.js`（`?mock=1` 离线预览）。页面为概览、日程、角色卡、关系与群聊、记忆、冲浪、动态、模型、机器人接口、设置。
 
-`qzone/list_and_trigger`（GET/POST）承载 Pages「动态」页：GET 返回 `{posts, interactions, status:{enabled, credentials, can_publish, publish_blocked_reason, gates, switches, counts}, qzone_enabled, manual_cookie_saved, manual_uin, source_types}`；POST `action` 支持 `toggle_qzone` / `save_credentials` / `test_connection` / `draft` / `publish` / `delete` / `check`（`check` 只巡检互动，不触发发说说）。
+`qzone/list_and_trigger`（GET/POST）承载 Pages「动态」页：GET 返回 `{posts, interactions, status:{enabled, credentials, onebot:{bound,app,version,uin,can_post,can_delete,verified}, can_publish, publish_channel, patrol_available, publish_blocked_reason, gates, switches, counts}, qzone_enabled, manual_cookie_saved, manual_uin, source_types}`；POST `action` 支持 `toggle_qzone` / `save_credentials` / `test_connection`（额外返回 `onebot` 能力）/ `draft` / `publish` / `delete` / `check`（`check` 只巡检互动，不触发发说说）；`publish` / `delete` 的响应带 `via: onebot|cookie` 说明实际通道。
 
 ---
 
