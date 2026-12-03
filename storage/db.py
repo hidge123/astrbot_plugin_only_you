@@ -303,6 +303,32 @@ class DatabaseManager:
             "ON qzone_interactions(soul_id, tid, comment_id, action_type);"
         )
 
+        # 10. 表情包元数据表（原图落盘 ``<data dir>/stickers/<soul>/``，
+        #     数据库只存相对路径与情绪 / 含义标注，GIF / WebP 动图完整保留）。
+        await self.execute(
+            """
+            CREATE TABLE IF NOT EXISTS stickers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                soul_id TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                emotion TEXT NOT NULL,
+                meaning TEXT NOT NULL,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                embedding_json TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                use_count INTEGER NOT NULL DEFAULT 0,
+                last_used_at INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            """
+        )
+        await self.execute(
+            "CREATE INDEX IF NOT EXISTS idx_stickers_soul ON stickers(soul_id);"
+        )
+
     async def _table_columns(self, table: str) -> set[str]:
         """Return the existing column names of ``table`` (empty set on failure)."""
         try:

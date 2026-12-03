@@ -159,14 +159,14 @@ class WebApiV28TestBase(DatabaseAsyncTestCase):
 
 
 # ==============================================================================
-# Route registration (v2.8 §6.1: 27 -> 31; v2.13 settings -> 34; v2.15 qzone -> 35)
+# Route registration (v2.8 §6.1: 27 -> 31; v2.13 settings -> 34; v2.15 qzone -> 35; stickers -> 36)
 # ==============================================================================
 class TestRouteRegistrationV28(WebApiV28TestBase):
     async def test_four_new_session_routes_registered(self):
         self.plugin.context.registered_routes.clear()
         self.api.register_routes()
         routes = self.plugin.context.registered_routes
-        assert len(routes) == 35
+        assert len(routes) == 36
         mapping = {
             item["route"].replace(mods.web_api.API_PREFIX, ""): item
             for item in routes

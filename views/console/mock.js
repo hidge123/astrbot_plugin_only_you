@@ -726,6 +726,25 @@
         ["vision_default_score", "看片缺省分", "int", 78, true, 0, 100, "分"],
         ["surf_history_max_per_soul", "冲浪历史保留上限", "int", 200, true, 30, 2000, "条"]
       ]
+    },
+    {
+      id: "stickers",
+      title: "表情包",
+      icon: "sticker",
+      description: "角色表情包的触发方式、发送概率、冷却与提示词注入预算（图库按角色在表情包页管理）。",
+      group: "stickers_config",
+      fields: [
+        ["sticker_trigger_mode", "触发模式", "select", "inline_tag", false, null, null, "", [
+          { value: "inline_tag", label: "主模型内联标签（推荐）" },
+          { value: "post_match", label: "后置自动匹配（兼容流式）" }
+        ]],
+        ["sticker_send_probability", "发送概率", "int", 60, false, 0, 100, "%"],
+        ["sticker_cooldown_seconds", "单会话冷却", "int", 60, false, 0, 3600, "秒"],
+        ["sticker_allow_in_busy", "繁忙时段允许", "bool", false],
+        ["sticker_recent_avoid_count", "防复读窗口", "int", 3, true, 0, 20, "张"],
+        ["sticker_inject_max_items", "清单注入上限", "int", 24, true, 1, 100, "条"],
+        ["sticker_max_file_mb", "单张体积上限", "int", 5, true, 1, 20, "MB"]
+      ]
     }
   ];
 
@@ -773,6 +792,7 @@
             if (field[5] != null) item.min = field[5];
             if (field[6] != null) item.max = field[6];
             if (field[7]) item.unit = field[7];
+            if (Array.isArray(field[8]) && field[8].length) item.options = clone(field[8]);
             if (field[2] === "secret") item.secret = true;
             if (field[0] === "mutation_impact_table") {
               item.fields = Object.keys(field[3]).map(function (key) {
@@ -3636,6 +3656,308 @@
     throw new Error("未知的 qzone 操作：" + action);
   }
 
+  /* ------------------------------------------------------------------ *
+   * 表情包（Stickers）Mock
+   * 说明：真实后端在 stickers/list_and_manage 里完成落盘 / CRUD / vision 识图，
+   *      这里维护一份按角色隔离的内存图库，保证页面在无后端时也能完整演示。
+   * ------------------------------------------------------------------ */
+  var MOCK_STICKER_AI_TAGS = [
+    {
+      emotion: "开心",
+      meaning: "开怀大笑，适合接住好消息或互相调侃得逞时发",
+      tags: ["大笑", "得意"]
+    },
+    {
+      emotion: "无语",
+      meaning: "表面笑嘻嘻其实很无语，适合吐槽对方犯蠢或离谱发言时发",
+      tags: ["翻白眼", "离谱"]
+    },
+    {
+      emotion: "委屈",
+      meaning: "被欺负或求安慰时用，眼睛湿漉漉地卖惨，适合私聊撒娇",
+      tags: ["求抱抱", "卖惨"]
+    },
+    {
+      emotion: "贴贴",
+      meaning: "主动凑近撒娇或表达亲密，适合关系很熟的人之间收尾",
+      tags: ["抱抱", "黏人"]
+    },
+    {
+      emotion: "震惊",
+      meaning: "下巴掉地上的夸张震惊，适合听到大瓜或离谱消息时发",
+      tags: ["大瓜", "不敢相信"]
+    }
+  ];
+
+  function mockStickerStamp(ts) {
+    return qzoneStamp(ts);
+  }
+
+  function stickerDefaultItems() {
+    var now = nowSeconds();
+    return [
+      {
+        id: 1,
+        emotion: "开心",
+        meaning: "开怀大笑，适合接住好消息或互相调侃得逞时发",
+        tags: ["大笑", "得意"],
+        enabled: true,
+        use_count: 12,
+        last_used_at: now - 3600,
+        created_at: now - 259200,
+        mime_type: "image/png",
+        file_size: 690,
+        preview: TINY_PNG_AVATAR,
+        preview_omitted: false,
+        missing: false,
+        has_embedding: true,
+        last_used_text: mockStickerStamp(now - 3600),
+        created_at_text: mockStickerStamp(now - 259200)
+      },
+      {
+        id: 2,
+        emotion: "无语",
+        meaning: "表面笑嘻嘻其实很无语，适合吐槽对方犯蠢或离谱发言时发",
+        tags: ["翻白眼", "离谱"],
+        enabled: true,
+        use_count: 8,
+        last_used_at: now - 7200,
+        created_at: now - 172800,
+        mime_type: "image/png",
+        file_size: 690,
+        preview: TINY_PNG_AVATAR,
+        preview_omitted: false,
+        missing: false,
+        has_embedding: true,
+        last_used_text: mockStickerStamp(now - 7200),
+        created_at_text: mockStickerStamp(now - 172800)
+      },
+      {
+        id: 3,
+        emotion: "委屈",
+        meaning: "被欺负或求安慰时用，眼睛湿漉漉地卖惨，适合私聊撒娇",
+        tags: ["求抱抱", "卖惨"],
+        enabled: false,
+        use_count: 2,
+        last_used_at: now - 86400,
+        created_at: now - 86400,
+        mime_type: "image/gif",
+        file_size: 102400,
+        preview: TINY_PNG_AVATAR,
+        preview_omitted: false,
+        missing: false,
+        has_embedding: false,
+        last_used_text: mockStickerStamp(now - 86400),
+        created_at_text: mockStickerStamp(now - 86400)
+      }
+    ];
+  }
+
+  function stickerStateOf(soulId) {
+    if (!db.stickerState) db.stickerState = {};
+    var key = soulId || "default_soul";
+    if (!db.stickerState[key]) {
+      db.stickerState[key] = { enabled: true, seq: 4, stickers: stickerDefaultItems() };
+    }
+    return db.stickerState[key];
+  }
+
+  function stickerStatsOf(state) {
+    var emotions = {};
+    var useCount = 0;
+    var enabled = 0;
+    (state.stickers || []).forEach(function (item) {
+      emotions[item.emotion || "未分类"] = (emotions[item.emotion || "未分类"] || 0) + 1;
+      useCount += num(item.use_count, 0);
+      if (item.enabled) enabled += 1;
+    });
+    var entries = Object.keys(emotions)
+      .map(function (emotion) {
+        return { emotion: emotion, count: emotions[emotion] };
+      })
+      .sort(function (left, right) {
+        return right.count - left.count || left.emotion.localeCompare(right.emotion);
+      });
+    return {
+      total: (state.stickers || []).length,
+      enabled: enabled,
+      disabled: (state.stickers || []).length - enabled,
+      use_count: useCount,
+      emotion_count: entries.length,
+      emotions: entries
+    };
+  }
+
+  function buildStickersPayload(soul) {
+    var state = stickerStateOf(soul ? soul.soul_id : "");
+    return {
+      soul_id: soul ? soul.soul_id : "",
+      stickers_enabled: state.enabled !== false,
+      stickers: clone(state.stickers || []),
+      stats: stickerStatsOf(state),
+      known_umos: knownUmos(),
+      max_file_mb: 5,
+      trigger_mode: "inline_tag",
+      send_probability: 60,
+      cooldown_seconds: 60,
+      allow_in_busy: false,
+      recent_avoid_count: 3,
+      inject_max_items: 24
+    };
+  }
+
+  function stickersGet(payload) {
+    var soul = findSoul(String(payload.soul_id || "")) || defaultSoul() || activeSoul();
+    return buildStickersPayload(soul);
+  }
+
+  function stickersPost(body) {
+    var action = String(body.action || "status").toLowerCase();
+    var soul = findSoul(String(body.soul_id || "")) || defaultSoul() || activeSoul();
+    var state = stickerStateOf(soul ? soul.soul_id : "");
+    if (action === "toggle_enabled") {
+      state.enabled = body.enabled === undefined ? !state.enabled : !!body.enabled;
+      return buildStickersPayload(soul);
+    }
+    if (action === "upload") {
+      var items = body.items;
+      if (!Array.isArray(items) || !items.length) {
+        items = [
+          {
+            data_url: body.data_url,
+            emotion: body.emotion,
+            meaning: body.meaning,
+            tags: body.tags
+          }
+        ];
+      }
+      var created = [];
+      var errors = [];
+      var now = nowSeconds();
+      items.forEach(function (item, index) {
+        if (!item || !String(item.data_url || "").startsWith("data:image/")) {
+          errors.push("第 " + (index + 1) + " 张：缺少图片数据");
+          return;
+        }
+        var row = {
+          id: state.seq++,
+          emotion: String(item.emotion || "未分类").slice(0, 16) || "未分类",
+          meaning: String(item.meaning || "").slice(0, 200),
+          tags: Array.isArray(item.tags) ? item.tags.slice(0, 8) : [],
+          enabled: body.enabled === false ? false : true,
+          use_count: 0,
+          last_used_at: 0,
+          created_at: now,
+          mime_type: "image/png",
+          file_size: Math.round(String(item.data_url).length * 0.72),
+          preview: String(item.data_url),
+          preview_omitted: false,
+          missing: false,
+          has_embedding: false,
+          last_used_text: "",
+          created_at_text: mockStickerStamp(now)
+        };
+        state.stickers.unshift(row);
+        created.push(clone(row));
+      });
+      var uploadPayload = buildStickersPayload(soul);
+      uploadPayload.created = created;
+      uploadPayload.errors = errors;
+      if (!created.length) throw new Error(errors[0] || "没有可上传的表情包");
+      return uploadPayload;
+    }
+    if (action === "update") {
+      var updateId = Number(body.sticker_id || body.id || 0);
+      var target = null;
+      state.stickers.forEach(function (item) {
+        if (Number(item.id) === updateId) target = item;
+      });
+      if (!target) throw new Error("未找到该表情包");
+      if (body.emotion !== undefined) target.emotion = String(body.emotion || "未分类").slice(0, 16) || "未分类";
+      if (body.meaning !== undefined) target.meaning = String(body.meaning || "").slice(0, 200);
+      if (body.tags !== undefined) {
+        target.tags = (Array.isArray(body.tags) ? body.tags : String(body.tags || "").split(/[,，、]+/))
+          .map(function (tag) {
+            return String(tag || "").trim();
+          })
+          .filter(Boolean)
+          .slice(0, 8);
+      }
+      if (body.enabled !== undefined) target.enabled = !!body.enabled;
+      var updatePayload = buildStickersPayload(soul);
+      updatePayload.sticker = clone(target);
+      return updatePayload;
+    }
+    if (action === "delete") {
+      var deleteIds = [];
+      if (Array.isArray(body.sticker_ids)) {
+        deleteIds = body.sticker_ids.map(Number);
+      } else if (body.sticker_id !== undefined) {
+        deleteIds = [Number(body.sticker_id)];
+      }
+      state.stickers = state.stickers.filter(function (item) {
+        return deleteIds.indexOf(Number(item.id)) < 0;
+      });
+      return buildStickersPayload(soul);
+    }
+    if (action === "batch_delete") {
+      var batchIds = (body.sticker_ids || []).map(Number);
+      state.stickers = state.stickers.filter(function (item) {
+        return batchIds.indexOf(Number(item.id)) < 0;
+      });
+      return buildStickersPayload(soul);
+    }
+    if (action === "batch_toggle") {
+      var toggleIds = (body.sticker_ids || []).map(Number);
+      var toggleOn = body.enabled !== false;
+      state.stickers.forEach(function (item) {
+        if (toggleIds.indexOf(Number(item.id)) >= 0) item.enabled = toggleOn;
+      });
+      return buildStickersPayload(soul);
+    }
+    if (action === "ai_tag") {
+      var aiId = Number(body.sticker_id || body.id || 0);
+      var preset = MOCK_STICKER_AI_TAGS[(aiId || state.seq) % MOCK_STICKER_AI_TAGS.length];
+      if (body.apply && aiId) {
+        var aiTarget = null;
+        state.stickers.forEach(function (item) {
+          if (Number(item.id) === aiId) aiTarget = item;
+        });
+        if (aiTarget) {
+          if (body.overwrite || !aiTarget.emotion || aiTarget.emotion === "未分类") aiTarget.emotion = preset.emotion;
+          if (body.overwrite || !aiTarget.meaning) aiTarget.meaning = preset.meaning;
+          if (body.overwrite || !(aiTarget.tags || []).length) aiTarget.tags = preset.tags.slice();
+        }
+      }
+      var aiPayload = buildStickersPayload(soul);
+      aiPayload.emotion = preset.emotion;
+      aiPayload.meaning = preset.meaning;
+      aiPayload.tags = preset.tags.slice();
+      aiPayload.applied = !!(body.apply && aiId);
+      return aiPayload;
+    }
+    if (action === "preview") {
+      var previewId = Number(body.sticker_id || body.id || 0);
+      var previewItem = null;
+      state.stickers.forEach(function (item) {
+        if (Number(item.id) === previewId) previewItem = item;
+      });
+      if (!previewItem) throw new Error("未找到该表情包");
+      return { sticker_id: previewId, preview: previewItem.preview || TINY_PNG_AVATAR };
+    }
+    if (action === "test_send") {
+      return {
+        sticker_id: Number(body.sticker_id || body.id || 0),
+        umo: String(body.umo || ""),
+        message: "测试表情包已发送"
+      };
+    }
+    if (action === "status") {
+      return buildStickersPayload(soul);
+    }
+    throw new Error("未知的 stickers 操作：" + action);
+  }
+
   function surfingGet(payload) {
     var soul = findSoul(String(payload.soul_id || "")) || defaultSoul() || activeSoul();
     ensureSoulV28Fields(soul);
@@ -3794,6 +4116,8 @@
         return method === "GET" ? surfingGet(payload) : surfingPost(payload);
       case "qzone/list_and_trigger":
         return method === "GET" ? qzoneGet(payload) : qzonePost(payload);
+      case "stickers/list_and_manage":
+        return method === "GET" ? stickersGet(payload) : stickersPost(payload);
 
       /* ---- 10 条新路由 ---- */
       case "dashboard/overview":

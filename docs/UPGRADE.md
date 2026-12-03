@@ -2,7 +2,7 @@
 
 > 适用对象：从 **v2.6.x ~ v3.1.x** 升级到 **v3.2.0** 的 AstrBot 部署（更早版本按同一流程升级，但旧行动卡 / 日程会在 v2.9 清理规则下被重抽或丢弃）。
 > 本文只写升级、迁移、校验、回滚与排障语义，不含真实服务器地址或密钥；命令中的 `$SERVER_IP`、`<数据目录>`、`/path/to/OnlyYou` 均为占位符。
-> 版本口径：插件 `v3.2.0`；Web API **35 条**（含 `settings/*` 三条）；控制台 **10 页**（含「设置」）；角色卡 **10 分区 / 36 字段**。
+> 版本口径：插件 `v3.2.0`；Web API **36 条**（含 `settings/*` 三条）；控制台 **11 页**（含「设置」「表情包」）；角色卡 **10 分区 / 36 字段**。
 > **版本基线**：3.0.0 起以 Major 作为配置 / 交互破坏性变更的分界；`_conf_schema.json` 退场、Pages「设置」成为唯一配置入口的契约从该版本起正式生效。3.1.0 为 Minor：模型角色重排与模型页保存交互变化，旧配置自动迁移；3.2.0 为 Minor：赛博冲浪深度升级与私聊防抖，纯加法迁移；从 v3.0.x / v3.1.x 升级无需手工改库。从 v2.12.x 及更早升级会自动执行下表的旧配置迁移。
 
 ---
@@ -40,6 +40,15 @@ v3.2.0 的赛博冲浪与私聊节奏升级（Minor，纯加法迁移）：
 - **私聊防抖**：私聊连续消息等待 `private_debounce_seconds`（默认 2 秒，0 = 关闭，clamp 0~10），只由最后一条统一触发回复；配置在「设置 → 读空气与防抖 → 私聊防抖等待」。窗口内的前几条消息仍进入滑窗，最终回复可参考整轮上下文。
 - **行为变化**：B 站 / 抖音请求失败时不再写入示例假数据，升级后冲浪记录可能变少，请确认服务器网络与 `douyin_api_base`；`surf_share_allow_groups` 默认关闭，避免误发群聊。
 - **回滚**：3.1.1 与 3.2.0 的数据库为纯加法（新列 / 新配置键），回退旧版会忽略它们；建议回滚前备份 `only_you.db` 与插件目录。
+
+本次新增表情包能力（纯加法迁移，无需手工改库）：
+
+- **新增页面**：控制台「表情包」页（`#/stickers`，位于冲浪 / 动态之后），按角色管理表情包：批量拖拽上传、单张 / 批量 AI 识图标记、情绪筛选、启停、删除与「测试发送」。
+- **新增数据**：SQLite `stickers` 表（幂等 `CREATE TABLE`，旧库启动时自动创建）+ `<数据目录>/stickers/<safe_soul_id>/` 原图目录；删除角色会级联删除该角色的表情包记录、原图与空目录。
+- **新增配置**（Pages「设置 → 表情包」）：`sticker_trigger_mode`（默认 `inline_tag`，可切 `post_match`）、`sticker_send_probability`（60%）、`sticker_cooldown_seconds`（60 秒）、`sticker_allow_in_busy`（默认关）、`sticker_recent_avoid_count`（3）、`sticker_inject_max_items`（24）、`sticker_max_file_mb`（5）。
+- **角色开关**：`souls/<id>.json` 的 `settings.stickers_enabled`（省略 = 启用），由表情包页顶部开关写入；升级时不会主动写入该键，老角色默认启用但图库为空，因此不会产生任何额外 Prompt 或发送行为。
+- **格式约束**：仅 PNG / JPG / GIF / WebP（魔数校验），单张默认 ≤ 5 MB；GIF / 动态 WebP 按原始二进制保存，不过 Canvas 压缩。
+- **回滚**：旧版本会忽略 `stickers` 表、`stickers_config` 分组与 `stickers/*` 目录（纯新增），可直接回退；如需彻底清理，停服后删除 `stickers` 表与 `<数据目录>/stickers/`。
 
 v3.1 的模型角色与交互变化（Minor）：
 
@@ -219,7 +228,7 @@ sqlite3 <数据目录>/only_you.db \
 
 有旧数据时，`legacy_umo_bindings_migrated` / `model_config_migrated_to_souls` / `legacy_user_identity_migrated_v2` / `user_relations_migrated_v1` 应为 `true`。本来就没有旧数据时 flag 可能不写入，属正常。
 
-### 5.4 Pages 验收（10 页）
+### 5.4 Pages 验收（11 页）
 
 | 页面 | 重点检查 |
 | :--- | :--- |
@@ -506,15 +515,15 @@ v2.10 只注入「形成时间」供模型解冻相对时间，**不会改写记
 [ ] 已备份旧版插件代码包
 [ ] 新代码已上传，__pycache__ / ._* 已清理
 [ ] 热重载或重启完成
-[ ] 日志：Registered 31 Web API routes / Plugin initialized successfully
+[ ] 日志：Registered 36 Web API routes / Plugin initialized successfully
 [ ] 日志：各迁移项符合预期，无 Traceback
 [ ] souls/*.json 存在，含 card / model_config / bound_platforms / settings / updated_at / revision
 [ ] souls 表含 revision 列；user_relations 每角色有行且含 proactive_enabled
 [ ] plugin_settings 迁移 flag 状态符合预期
-[ ] Pages 9 页可打开（含「设置」），关系 / 机器人接口页按角色工作
+[ ] Pages 11 页可打开（含「设置」「表情包」），关系 / 机器人接口页按角色工作
 [ ] 记忆页显示形成时间；关系页主动回复开关可保存并刷新保持
 [ ] 非 @ 群消息门闸符合预期（默认 80%，可调 0~100 或关闭）
-[ ] 两个角色各自模型与关系互不影响
+[ ] 两个角色各自模型 / 关系 / 表情包互不影响；删除角色后表情包记录与原图被级联清理
 [ ] 重启不重复分享视频 / 不重复聊繁忙成果；未读按语义清空
 [ ] 记录升级时间、版本号、备份路径与回滚步骤
 ```

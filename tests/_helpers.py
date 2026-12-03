@@ -58,6 +58,7 @@ def load_plugin_modules():
     import OnlyYou.core.schedule_mutator as schedule_mutator
     import OnlyYou.core.soul_manager as soul_manager
     import OnlyYou.core.state_machine as state_machine
+    import OnlyYou.core.sticker_manager as sticker_manager
     import OnlyYou.core.time_utils as time_utils
     import OnlyYou.core.user_relation as user_relation
     import OnlyYou.core.web_api as web_api
@@ -82,6 +83,7 @@ def load_plugin_modules():
         schedule_mutator=schedule_mutator,
         soul_manager=soul_manager,
         state_machine=state_machine,
+        sticker_manager=sticker_manager,
         time_utils=time_utils,
         user_relation=user_relation,
         web_api=web_api,
@@ -673,6 +675,12 @@ async def build_fake_plugin(
         schedule_mutator=schedule_mutator,
         plugin_config=config,
     )
+    sticker_library = mods.sticker_manager.StickerManager(
+        db=db,
+        model_hub=hub,
+        plugin_config=config,
+        data_dir=tmpdir,
+    )
     qzone_client = mods.qzone_client.QzoneClient(context=context)
     qzone_pipeline = mods.qzone_pipeline.QzonePipeline(
         client=qzone_client,
@@ -702,6 +710,7 @@ async def build_fake_plugin(
         config_manager=config_manager,
         qzone_client=qzone_client,
         qzone_pipeline=qzone_pipeline,
+        sticker_manager=sticker_library,
     )
     api = mods.web_api.OnlyYouWebAPI(plugin)
     plugin.web_api = api

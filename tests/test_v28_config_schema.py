@@ -4,8 +4,8 @@
 
 1. 仓库不再有 ``_conf_schema.json`` —— AstrBot 原生插件配置面板退场，Pages
    「设置」页是唯一配置入口（保存后原地热更新，不重载插件）；
-2. 6 大数据分组齐全（schedule / proactive / atmosphere / memory / relationship /
-   surfing），每组都有「常规 + 高级」两层字段；
+2. 8 大数据分组齐全（schedule / proactive / atmosphere / memory / relationship /
+   surfing / qzone / stickers），每组都有「常规 + 高级」两层字段；
 3. 每个字段都有短标题（``label``）、完整说明（``hint``）、合法默认值与类型；
 4. 不当开关不回流：``surfing_config`` 全局冲浪开关、``relationship_config`` 用户名单
    仍由 Pages / Soul JSON 唯一管理。
@@ -39,7 +39,7 @@ class TestRuntimeConfigSchema(unittest.TestCase):
     def test_legacy_conf_schema_file_is_gone(self):
         assert not os.path.exists(os.path.join(PROJECT_ROOT, "_conf_schema.json"))
 
-    def test_seven_sections_and_two_tiers(self):
+    def test_eight_sections_and_two_tiers(self):
         sections = config_manager.SECTIONS
         assert [item.id for item in sections] == [
             "schedule",
@@ -49,6 +49,7 @@ class TestRuntimeConfigSchema(unittest.TestCase):
             "relationship",
             "surfing",
             "qzone",
+            "stickers",
         ]
         for section in sections:
             assert section.title and section.icon and section.description
@@ -66,6 +67,7 @@ class TestRuntimeConfigSchema(unittest.TestCase):
             "relationship_config",
             "surfing_config",
             "qzone_config",
+            "stickers_config",
         }
         # Group B (proactive / unread) intentionally shares the roguelite group.
         proactive = config_manager.SECTION_MAP["proactive"]

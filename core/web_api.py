@@ -533,6 +533,12 @@ class OnlyYouWebAPI:
                 ["GET", "POST"],
                 "OnlyYou: QQ 空间动态（连接状态/开关/备用Cookie/AI拟稿/发说说/删除/巡检互动）",
             ),
+            (
+                f"{API_PREFIX}/stickers/list_and_manage",
+                self.api_stickers_list_and_manage,
+                ["GET", "POST"],
+                "OnlyYou: 按角色管理表情包（批量上传/情绪标注/AI识图/启停/删除/测试发送）",
+            ),
             # ------------------------------------------------------------------
             # New Plugin Pages routes (2026 revamp): overview / character card /
             # plugin-autonomous four-role models / default session routing.
@@ -3451,6 +3457,251 @@ class OnlyYouWebAPI:
         except Exception as e:
             logger.warning(f"[OnlyYou] api_qzone_list_and_trigger error: {e}")
             return err_response(f"QQ 空间操作失败: {e}")
+
+    # ==========================================================================
+    # 5c. Stickers (`stickers/list_and_manage`, per-Soul library)
+    # ==========================================================================
+    async def _stickers_payload(
+        self, soul: Any, manager: Any, with_previews: bool = True
+    ) -> dict[str, Any]:
+        """List + stats + page switches for the「表情包」page.
+
+        ``with_previews=False`` is used by single-image AI tagging responses: the
+        admin page only needs the updated fields and will refresh the wall itself,
+        so we avoid re-sending up to 4 MB of base64 previews per marked image.
+        """
+        items = await manager.list_for_ui(soul.soul_id, with_previews=with_previews)
+        stats = await manager.stats(soul.soul_id)
+        try:
+            bindings = await self.plugin.soul_manager.get_umo_bindings()
+        except Exception:  # noqa: BLE001 - known UMOs are only a convenience list
+            bindings = {}
+        return {
+            "soul_id": str(getattr(soul, "soul_id", "") or ""),
+            "stickers_enabled": manager.is_enabled(soul),
+            "stickers": items,
+            "stats": stats,
+            "known_umos": self._collect_known_umos(bindings),
+            "max_file_mb": manager.max_file_mb,
+            "trigger_mode": manager.trigger_mode,
+            "send_probability": manager.send_probability,
+            "cooldown_seconds": manager.cooldown_seconds,
+            "allow_in_busy": manager.allow_in_busy,
+            "recent_avoid_count": manager.recent_avoid_count,
+            "inject_max_items": manager.inject_max_items,
+        }
+
+    @staticmethod
+    def _sticker_ids_from_body(body: dict[str, Any]) -> list[int]:
+        raw = body.get("sticker_ids")
+        if raw is None:
+            raw = body.get("ids")
+        if raw is None and body.get("sticker_id") is not None:
+            raw = [body.get("sticker_id")]
+        if not isinstance(raw, (list, tuple, set)):
+            raw = [raw]
+        result: list[int] = []
+        for item in raw:
+            try:
+                value = int(item)
+            except (TypeError, ValueError):
+                continue
+            if value > 0 and value not in result:
+                result.append(value)
+        return result
+
+    async def api_stickers_list_and_manage(self) -> dict[str, Any]:
+        """Pages「表情包」page: list / upload / tag / toggle / delete / AI / test send."""
+        try:
+            await self.plugin._ensure_initialized()
+            manager = getattr(self.plugin, "sticker_manager", None)
+            if manager is None:
+                return err_response("表情包管理器未初始化")
+            method = self._get_method()
+
+            if method == "GET":
+                soul = await self._resolve_soul(self._get_query_param("soul_id"))
+                return ok_response(await self._stickers_payload(soul, manager))
+
+            body = await self._get_json_body()
+            action = str(body.get("action") or "status").strip().lower()
+            soul = await self._resolve_soul(str(body.get("soul_id") or ""))
+            if soul is None:
+                return err_response("未找到指定角色")
+
+            if action == "toggle_enabled":
+                enabled = _as_bool(body.get("enabled", True), default=True)
+                soul = await self._save_soul_setting(soul, "stickers_enabled", enabled)
+                payload = await self._stickers_payload(soul, manager)
+                return ok_response(
+                    payload,
+                    message=("已开启" if enabled else "已关闭") + "该角色的表情包发送",
+                )
+
+            if action == "upload":
+                raw_items = body.get("items")
+                if not isinstance(raw_items, list) or not raw_items:
+                    raw_items = [
+                        {
+                            "data_url": body.get("data_url"),
+                            "emotion": body.get("emotion"),
+                            "meaning": body.get("meaning"),
+                            "tags": body.get("tags"),
+                            "enabled": body.get("enabled", True),
+                        }
+                    ]
+                created: list[dict[str, Any]] = []
+                errors: list[str] = []
+                for index, item in enumerate(raw_items, start=1):
+                    if not isinstance(item, dict):
+                        errors.append(f"第 {index} 张：数据格式错误")
+                        continue
+                    try:
+                        row = await manager.create_sticker(
+                            soul.soul_id,
+                            data_url=str(item.get("data_url") or ""),
+                            emotion=str(item.get("emotion") or ""),
+                            meaning=str(item.get("meaning") or ""),
+                            tags=item.get("tags"),
+                            enabled=_as_bool(item.get("enabled", True), True),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - one bad file must not abort
+                        errors.append(f"第 {index} 张：{exc}")
+                        continue
+                    created.append(manager.public_row(row))
+                payload = await self._stickers_payload(soul, manager)
+                payload["created"] = created
+                payload["errors"] = errors
+                if not created:
+                    return err_response(
+                        errors[0] if errors else "没有可上传的表情包", data=payload
+                    )
+                message = f"已上传 {len(created)} 张表情包"
+                if errors:
+                    message += f"（{len(errors)} 张失败）"
+                return ok_response(payload, message=message)
+
+            if action == "update":
+                sticker_id = body.get("sticker_id", body.get("id"))
+                if sticker_id in (None, ""):
+                    return err_response("缺少 sticker_id")
+                fields: dict[str, Any] = {}
+                for key in ("emotion", "meaning", "tags"):
+                    if key in body:
+                        fields[key] = body.get(key)
+                if "enabled" in body:
+                    fields["enabled"] = _as_bool(body.get("enabled"), True)
+                if not fields:
+                    return err_response("没有需要更新的字段")
+                updated = await manager.update_sticker(
+                    soul.soul_id, sticker_id, **fields
+                )
+                if updated is None:
+                    return err_response("未找到该表情包")
+                payload = await self._stickers_payload(soul, manager)
+                payload["sticker"] = manager.public_row(updated)
+                return ok_response(payload, message="表情包标注已更新")
+
+            if action == "delete":
+                sticker_ids = self._sticker_ids_from_body(body)
+                if not sticker_ids:
+                    return err_response("缺少 sticker_id")
+                deleted = 0
+                for sticker_id in sticker_ids:
+                    if await manager.delete_sticker(soul.soul_id, sticker_id):
+                        deleted += 1
+                if not deleted:
+                    return err_response("未找到可删除的表情包")
+                return ok_response(
+                    await self._stickers_payload(soul, manager),
+                    message=f"已删除 {deleted} 张表情包（含本地原图）",
+                )
+
+            if action == "batch_delete":
+                sticker_ids = self._sticker_ids_from_body(body)
+                if not sticker_ids:
+                    return err_response("请先勾选要删除的表情包")
+                removed = await manager.batch_delete(soul.soul_id, sticker_ids)
+                return ok_response(
+                    await self._stickers_payload(soul, manager),
+                    message=f"已删除 {removed} 张表情包（含本地原图）",
+                )
+
+            if action == "batch_toggle":
+                sticker_ids = self._sticker_ids_from_body(body)
+                if not sticker_ids:
+                    return err_response("请先勾选要操作的表情包")
+                enabled = _as_bool(body.get("enabled", True), True)
+                changed = await manager.batch_toggle(
+                    soul.soul_id, sticker_ids, enabled
+                )
+                return ok_response(
+                    await self._stickers_payload(soul, manager),
+                    message=("已启用 " if enabled else "已停用 ")
+                    + f"{changed} 张表情包",
+                )
+
+            if action == "ai_tag":
+                sticker_id = body.get("sticker_id", body.get("id"))
+                data_url = str(body.get("data_url") or "")
+                if not data_url and sticker_id in (None, ""):
+                    return err_response("缺少图片数据或表情包 ID")
+                result = await manager.ai_tag(
+                    soul,
+                    data_url=data_url,
+                    sticker_id=sticker_id,
+                    apply=_as_bool(body.get("apply"), False),
+                    overwrite=_as_bool(body.get("overwrite"), False),
+                    umo=str(body.get("umo") or "").strip() or None,
+                )
+                if not result.get("ok"):
+                    return err_response(str(result.get("message") or "AI 识图失败"))
+                payload = await self._stickers_payload(
+                    soul, manager, with_previews=False
+                )
+                payload.update(
+                    {
+                        "emotion": result.get("emotion"),
+                        "meaning": result.get("meaning"),
+                        "tags": result.get("tags"),
+                        "applied": bool(result.get("applied")),
+                    }
+                )
+                return ok_response(
+                    payload, message=str(result.get("message") or "已生成标注")
+                )
+
+            if action == "preview":
+                sticker_id = body.get("sticker_id", body.get("id"))
+                preview = await manager.preview_for(soul.soul_id, sticker_id)
+                if not preview:
+                    return err_response("表情包原图不存在或体积过大")
+                return ok_response(
+                    {"sticker_id": sticker_id, "preview": preview}
+                )
+
+            if action == "test_send":
+                sticker_id = body.get("sticker_id", body.get("id"))
+                umo = str(body.get("umo") or "").strip()
+                if not umo:
+                    return err_response("请选择测试发送目标会话")
+                result = await manager.test_send(
+                    self.plugin.platform_bridge, soul.soul_id, sticker_id, umo
+                )
+                if not result.get("ok"):
+                    return err_response(str(result.get("message") or "发送失败"))
+                return ok_response(
+                    {"sticker_id": sticker_id, "umo": umo},
+                    message=str(result.get("message") or "已发送"),
+                )
+
+            if action == "status":
+                return ok_response(await self._stickers_payload(soul, manager))
+
+            return err_response(f"未知的 stickers 操作：{action}")
+        except Exception as e:
+            logger.warning(f"[OnlyYou] api_stickers_list_and_manage error: {e}")
+            return err_response(f"表情包操作失败: {e}")
 
     # ==========================================================================
     # 6. Dashboard Overview (`dashboard/overview`)

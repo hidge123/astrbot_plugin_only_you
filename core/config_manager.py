@@ -14,7 +14,7 @@ AstrBot 原生插件配置（``_conf_schema.json``）已退场，Pages「设置�
    子模块无需重建即可读到新值；同时触发子模块 ``reload_config()`` 与插件心跳唤醒。
 4. **常规 / 高级双层**：每个字段带 ``advanced`` 标记，Pages 设置页默认折叠高级参数。
 
-七大数据分组（前端 section id → 存储分组）：
+八大数据分组（前端 section id → 存储分组）：
 
 ==========================  =====================================
 section                      storage group
@@ -26,6 +26,7 @@ section                      storage group
 ``relationship``             ``relationship_config``
 ``surfing``                  ``surfing_config``
 ``qzone``                    ``qzone_config``
+``stickers``                 ``stickers_config``
 ==========================  =====================================
 """
 
@@ -60,7 +61,7 @@ LEGACY_MIGRATED_KEY = "legacy_astrbot_config_migrated"
 CONFIG_VERSION = 1
 
 #: 字段类型白名单。
-FIELD_TYPES = ("bool", "int", "float", "text", "secret", "list", "object", "ratios")
+FIELD_TYPES = ("bool", "int", "float", "text", "secret", "list", "object", "ratios", "select")
 
 #: 默认紧急关键词表（原 core/schedule_mutator.URGENT_KEYWORDS）。
 DEFAULT_URGENT_KEYWORDS = [
@@ -460,7 +461,35 @@ def build_sections() -> tuple[ConfigSection, ...]:
         ),
     )
 
-    return (schedule, proactive, atmosphere, memory, relationship, surfing, qzone)
+    stickers = ConfigSection(
+        id="stickers",
+        title="表情包",
+        icon="sticker",
+        description="角色表情包的触发方式、发送概率、冷却与提示词注入预算（图库按角色在表情包页管理）。",
+        storage_group="stickers_config",
+        fields=(
+            _f("sticker_trigger_mode", "触发模式", "select", "inline_tag",
+               "主模型内联标签：回复末尾附带 [表情:标签] 后由插件换成图片；后置自动匹配：回复发出后再按语义补一张图。",
+               options=(
+                   {"value": "inline_tag", "label": "主模型内联标签（推荐）"},
+                   {"value": "post_match", "label": "后置自动匹配（兼容流式）"},
+               )),
+            _f("sticker_send_probability", "发送概率", "int", 60,
+               "命中表情标签后按该概率真的配图；其余情况只静默剥离标签。", 0, 100, "%"),
+            _f("sticker_cooldown_seconds", "单会话冷却", "int", 60,
+               "同一群聊 / 私聊两次发图的最小间隔；0 = 不冷却。", 0, 3600, "秒"),
+            _f("sticker_allow_in_busy", "繁忙时段允许", "bool", False,
+               "繁忙（BUSY_TASK）时间块内是否也允许发表情包。"),
+            _f("sticker_recent_avoid_count", "防复读窗口", "int", 3,
+               "同一会话最近发过的表情包张数，同标签轮换时优先避开。", 0, 20, "张", True),
+            _f("sticker_inject_max_items", "清单注入上限", "int", 24,
+               "单次注入 System Prompt 的情绪标签行数上限，控制 Token 开销。", 1, 100, "条", True),
+            _f("sticker_max_file_mb", "单张体积上限", "int", 5,
+               "允许上传的单张表情包体积上限。", 1, 20, "MB", True),
+        ),
+    )
+
+    return (schedule, proactive, atmosphere, memory, relationship, surfing, qzone, stickers)
 
 
 SECTIONS: tuple[ConfigSection, ...] = build_sections()
@@ -576,6 +605,12 @@ def coerce_field_value(config_field: ConfigField, value: Any) -> Any:
         return normalize_recall_bucket_ratios(value)
     if kind == "object":
         return normalize_impact_table(value)
+    if kind == "select":
+        allowed = [str(item.get("value")) for item in config_field.options if isinstance(item, dict)]
+        text = _as_text(value, str(default or ""), 80)
+        if allowed and text not in allowed:
+            return str(default or (allowed[0] if allowed else ""))
+        return text
     return value
 
 
@@ -970,6 +1005,8 @@ class PluginConfigManager:
                     item["secret"] = True
                 if config_field.fields:
                     item["fields"] = [dict(sub) for sub in config_field.fields]
+                if config_field.options:
+                    item["options"] = [dict(option) for option in config_field.options]
                 fields.append(item)
             sections.append(
                 {
