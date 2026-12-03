@@ -178,6 +178,37 @@
     );
   }
 
+  function selectInputHtml(sectionId, field, value) {
+    var options = Array.isArray(field.options) ? field.options : [];
+    var current = String(value == null ? "" : value);
+    var hasCurrent = false;
+    options.forEach(function (option) {
+      if (String(option.value == null ? "" : option.value) === current) hasCurrent = true;
+    });
+    var html =
+      '<select class="select settings-input" data-section="' +
+      esc(sectionId) +
+      '" data-key="' +
+      esc(field.key) +
+      '">';
+    if (!options.length) {
+      html += '<option value="' + esc(current) + '">' + esc(current) + "</option>";
+    }
+    options.forEach(function (option, index) {
+      var optValue = String(option.value == null ? "" : option.value);
+      var selected = hasCurrent ? optValue === current : index === 0;
+      html +=
+        '<option value="' +
+        esc(optValue) +
+        '"' +
+        (selected ? " selected" : "") +
+        ">" +
+        esc(option.label || optValue) +
+        "</option>";
+    });
+    return html + "</select>";
+  }
+
   function objectInputHtml(sectionId, field, value) {
     var current = value && typeof value === "object" ? value : {};
     var subs = Array.isArray(field.fields) ? field.fields : [];
@@ -363,6 +394,9 @@
     }
     if (field.type === "int" || field.type === "float") {
       return '<div class="settings-number">' + numberInputHtml(sectionId, field, value) + "</div>";
+    }
+    if (field.type === "select") {
+      return selectInputHtml(sectionId, field, value);
     }
     if (field.type === "secret") {
       return (

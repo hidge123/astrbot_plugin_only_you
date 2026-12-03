@@ -110,7 +110,7 @@ except ImportError:
     filter = _FilterStub()
 
 try:
-    from astrbot.api.message_components import Plain, Record
+    from astrbot.api.message_components import Image, Plain, Record
 except ImportError:
     # Minimal message component stubs so the plugin stays importable offline.
     class Plain:  # type: ignore[no-redef]
@@ -119,6 +119,23 @@ except ImportError:
 
         def __repr__(self) -> str:
             return f"Plain({self.text!r})"
+
+    class Image:  # type: ignore[no-redef]
+        def __init__(
+            self,
+            file: Optional[str] = None,
+            url: Optional[str] = None,
+            **kwargs: Any,
+        ):
+            self.file = file
+            self.url = url
+
+        @classmethod
+        def fromFileSystem(cls, path: str):
+            return cls(file=path, url=path)
+
+        def __repr__(self) -> str:
+            return f"Image({self.file or self.url!r})"
 
     class Record:  # type: ignore[no-redef]
         def __init__(
@@ -162,6 +179,11 @@ from .core.runtime_state import (
 from .core.schedule_mutator import BoundedScheduleMutator
 from .core.soul_manager import SoulManager
 from .core.state_machine import ActionType, BotState, StateController, UserTier
+from .core.sticker_manager import (
+    STICKER_TAG_PATTERN,
+    StickerManager,
+    render_readable_trace,
+)
 from .core.time_utils import describe_time_anchor
 from .core.user_relation import UserRelationManager
 from .core.web_api import OnlyYouWebAPI
@@ -785,6 +807,13 @@ class OnlyYouPlugin(Star):
             db=self.db,
             plugin_config=self.config,
         )
+        # 表情包：原图落盘 + SQLite 元数据，按角色严格隔离。
+        self.sticker_manager = StickerManager(
+            db=self.db,
+            model_hub=self.model_hub,
+            plugin_config=self.config,
+            data_dir=data_dir,
+        )
         self.web_api = OnlyYouWebAPI(plugin=self)
         self.web_api.register_routes()
 
@@ -870,6 +899,16 @@ class OnlyYouPlugin(Star):
                 self.soul_manager.on_soul_deleted = purge
             except Exception:  # noqa: BLE001 - defensive: optional hook
                 pass
+        # 表情包按角色级联清理（数据库行 + 磁盘原图目录）。删除角色是异步流程，
+        # 因此挂在 SoulManager 的可选异步钩子上（同步钩子无法 safely await DB）。
+        sticker_manager = getattr(self, "sticker_manager", None)
+        if sticker_manager is not None:
+            try:
+                self.soul_manager.on_soul_deleted_async = (
+                    sticker_manager.delete_soul_stickers
+                )
+            except Exception as exc:  # noqa: BLE001 - optional hook
+                logger.warning(f"[OnlyYou] bind sticker cascade hook failed: {exc}")
         # v2.8: migrate legacy per-UMO bindings into bot-instance (platform) bindings
         # and catch up a missed daily Forgetting GC after a restart.
         try:
@@ -3708,6 +3747,184 @@ class OnlyYouPlugin(Star):
         except Exception:  # noqa: BLE001
             pass
 
+    # ==========================================================================
+    # 2b. 表情包：Prompt 注入 / 回复配图 / 后置补发
+    # ==========================================================================
+    def _sticker_manager(self) -> Any:
+        return getattr(self, "sticker_manager", None)
+
+    async def _sticker_current_action_type(self, soul: Any) -> Any:
+        """Current 24h block action type (``BUSY_TASK`` gates sticker sending)."""
+        try:
+            slot = await self.deck_engine.get_current_slot(
+                soul_id=soul.soul_id,
+                custom_cards=getattr(soul, "state_event_cards", None),
+                chronotype=getattr(soul, "chronotype", "normal"),
+            )
+            return getattr(slot, "action_type", None)
+        except Exception as exc:  # noqa: BLE001 - never block a reply on schedule
+            logger.debug(f"[OnlyYou] resolve sticker action type failed: {exc}")
+            return None
+
+    async def _inject_sticker_prompt(
+        self, req: ProviderRequest, soul: Any, umo: str
+    ) -> None:
+        """Append the per-Soul usable-sticker catalogue to the System Prompt."""
+        manager = self._sticker_manager()
+        if manager is None:
+            return
+        try:
+            block = await manager.build_prompt_block(
+                soul,
+                query_text=str(getattr(req, "prompt", "") or ""),
+                umo=umo,
+            )
+        except Exception as exc:  # noqa: BLE001 - optional prompt block
+            logger.warning(f"[OnlyYou] sticker prompt injection failed: {exc}")
+            return
+        if not block:
+            return
+        try:
+            system_prompt = getattr(req, "system_prompt", "") or ""
+            req.system_prompt = (system_prompt + "\n\n" + block).strip()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[OnlyYou] attach sticker prompt failed: {exc}")
+
+    async def _decorate_sticker_result(self, event: AstrMessageEvent) -> None:
+        """Strip ``[表情:xxx]`` markers and append the matched local image.
+
+        Runs at the very start of ``on_decorating_result`` (before native segmented
+        reply / TTS), so the marker is never spoken by TTS and never leaks to chat.
+        """
+        manager = self._sticker_manager()
+        if manager is None:
+            return
+        try:
+            result = event.get_result()
+        except Exception:  # noqa: BLE001 - fake events may not expose a result
+            return
+        if result is None:
+            return
+        is_llm_result = getattr(result, "is_llm_result", None)
+        if callable(is_llm_result):
+            try:
+                if not is_llm_result():
+                    return
+            except Exception:
+                pass
+        chain = getattr(result, "chain", None)
+        if not chain:
+            return
+        text = "".join(
+            str(getattr(comp, "text", "") or "")
+            for comp in chain
+            if isinstance(comp, Plain)
+        )
+        if not text or not STICKER_TAG_PATTERN.search(text):
+            return
+        umo = getattr(event, "unified_msg_origin", "") or "default_umo"
+        try:
+            soul = await self.soul_manager.resolve_soul(umo=umo, allow_llm_seed=False)
+        except Exception as exc:  # noqa: BLE001 - keep the raw text if Soul is missing
+            logger.warning(f"[OnlyYou] sticker decoration soul resolve failed: {exc}")
+            return
+        action_type = await self._sticker_current_action_type(soul)
+        outcome = await manager.handle_reply_text(
+            soul, umo, text, action_type=action_type
+        )
+        clean_text = str(outcome.get("text") or "")
+        sticker = outcome.get("sticker")
+
+        image_component = None
+        if sticker is not None:
+            image_path = manager.absolute_path(sticker)
+            if image_path:
+                image_component = PlatformBridge.build_local_image(image_path)
+            if image_component is None:
+                logger.warning(
+                    "[OnlyYou] build sticker image component failed: %s",
+                    sticker.get("file_path"),
+                )
+
+        new_chain: list[Any] = []
+        inserted_plain = False
+        for comp in chain:
+            if isinstance(comp, Plain):
+                if not inserted_plain and clean_text.strip():
+                    new_chain.append(Plain(clean_text))
+                    inserted_plain = True
+                continue
+            new_chain.append(comp)
+        if clean_text.strip() and not inserted_plain:
+            new_chain.insert(0, Plain(clean_text))
+        if image_component is not None:
+            new_chain.append(image_component)
+            await manager.confirm_sent(soul, umo, sticker)
+            logger.info(
+                "[OnlyYou] sticker attached: id=%s emotion=%s",
+                sticker.get("id"),
+                sticker.get("emotion"),
+            )
+        elif outcome.get("skipped"):
+            logger.info(
+                "[OnlyYou] sticker skipped (%s): labels=%s",
+                outcome.get("skipped"),
+                outcome.get("labels"),
+            )
+        result.chain = new_chain
+
+    @staticmethod
+    def _force_strip_sticker_markers(event: AstrMessageEvent) -> None:
+        """Best-effort marker removal used when the full decoration pass failed."""
+        try:
+            result = event.get_result()
+            chain = getattr(result, "chain", None)
+            if not chain:
+                return
+            new_chain: list[Any] = []
+            for comp in chain:
+                if isinstance(comp, Plain):
+                    text = str(getattr(comp, "text", "") or "")
+                    if STICKER_TAG_PATTERN.search(text):
+                        cleaned = STICKER_TAG_PATTERN.sub("", text).strip()
+                        if cleaned:
+                            new_chain.append(Plain(cleaned))
+                        continue
+                new_chain.append(comp)
+            result.chain = new_chain
+        except Exception:  # noqa: BLE001 - the safety net itself must never raise
+            pass
+
+    async def _maybe_post_match_sticker(
+        self, soul: Any, umo: str, reply_text: str, action_type: Any = None
+    ) -> None:
+        """``post_match`` mode: send a matching sticker after the text reply."""
+        manager = self._sticker_manager()
+        if manager is None or manager.trigger_mode != "post_match":
+            return
+        try:
+            sticker = await manager.post_match(
+                soul, umo, reply_text, action_type=action_type
+            )
+        except Exception as exc:  # noqa: BLE001 - post matching is best effort
+            logger.warning(f"[OnlyYou] sticker post-match failed: {exc}")
+            return
+        if sticker is None:
+            return
+        image_path = manager.absolute_path(sticker)
+        if not image_path:
+            return
+        sent = await self.platform_bridge.send_image_message(
+            umo, image_path, from_file=True
+        )
+        if sent:
+            await manager.confirm_sent(soul, umo, sticker)
+            logger.info(
+                "[OnlyYou] post-match sticker sent: id=%s emotion=%s",
+                sticker.get("id"),
+                sticker.get("emotion"),
+            )
+
     @filter.on_llm_request()
     async def on_llm_request_hook(self, event: AstrMessageEvent, req: ProviderRequest):
         """
@@ -3750,6 +3967,9 @@ class OnlyYouPlugin(Star):
         except Exception as exc:  # noqa: BLE001 - never block the reply
             logger.warning(f"[OnlyYou] shared video context hook failed: {exc}")
 
+        # 表情包：只有该角色启用了表情包且图库非空时才注入清单，零 Token 开销。
+        await self._inject_sticker_prompt(req, soul, umo)
+
     # ==========================================================================
     # 3. Response Recording & Mutation Monologue Consumption (`on_llm_response`)
     # ==========================================================================
@@ -3783,9 +4003,17 @@ class OnlyYouPlugin(Star):
                 except Exception as exc:  # noqa: BLE001 - recording still uses cleaned
                     logger.debug(f"[OnlyYou] rewrite completion_text failed: {exc}")
 
+        # 表情包：写入滑窗时把 `[表情:无语]` 换成可读短痕，既不留语法指令，
+        # 也让下一轮记得自己刚发过什么表情（原始标记继续留给装饰阶段消费）。
+        record_text = reply_text
+        try:
+            record_text = render_readable_trace(reply_text)
+        except Exception as exc:  # noqa: BLE001 - recording must never break replies
+            logger.debug(f"[OnlyYou] render sticker trace failed: {exc}")
+
         self.session_buffer.record_assistant_message(
             umo=umo,
-            content=reply_text,
+            content=record_text,
             is_proactive=False,
             soul_name=soul.name,
             on_overflow_callback=getattr(self, "_on_window_overflow", None),
@@ -3840,6 +4068,14 @@ class OnlyYouPlugin(Star):
             current_slot.mutation_monologue = ""
             await self.deck_engine.save_run(run)
 
+        # 后置自动匹配模式：文本已经生成，按语义挑一张图补发（流式输出也安全）。
+        try:
+            await self._maybe_post_match_sticker(
+                soul, umo, reply_text, action_type=current_slot.action_type
+            )
+        except Exception as exc:  # noqa: BLE001 - never break response recording
+            logger.warning(f"[OnlyYou] post-match sticker hook failed: {exc}")
+
     # ==========================================================================
     # 4. Plugin-autonomous TTS (`on_decorating_result`, runs before native TTS)
     # ==========================================================================
@@ -3864,13 +4100,21 @@ class OnlyYouPlugin(Star):
 
     @filter.on_decorating_result()
     async def on_decorating_result_hook(self, event: AstrMessageEvent):
-        """Replace LLM text replies with a synthesized voice message (best effort).
+        """Decorate the outgoing chain: stickers first, then plugin TTS.
 
         AstrBot's ``ResultDecorateStage`` runs ``on_decorating_result`` hooks *before*
-        segmented reply and native TTS, so converting the ``Plain`` segments into a
-        ``Record`` here guarantees the native TTS cannot synthesize the same text
-        again (unless ``dual_output`` is enabled by the user).
+        segmented reply and native TTS.  Sticker markers must therefore be stripped
+        and replaced with an ``Image`` **before** TTS reads the text (otherwise TTS
+        would speak ``[表情:无语]``); the TTS pass then only rewrites the remaining
+        ``Plain`` segments into a ``Record`` (unless ``dual_output`` is enabled).
         """
+        try:
+            await self._decorate_sticker_result(event)
+        except Exception as exc:  # noqa: BLE001 - a sticker failure must not block
+            logger.warning(f"[OnlyYou] sticker decorating hook failed: {exc}")
+            # Safety net: even if matching / DB access failed, the raw marker must
+            # never reach the chat bubble or the TTS synthesizer.
+            self._force_strip_sticker_markers(event)
         try:
             umo = getattr(event, "unified_msg_origin", "") or "default_umo"
             try:

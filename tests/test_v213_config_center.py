@@ -144,7 +144,7 @@ class TestSettingsApi(ConfigManagerTestBase):
     async def test_settings_get_save_reset_envelope(self):
         plugin, self.api = await self.build()
         data = self.assert_ok(await self.call("GET", self.api.api_settings_get))
-        assert len(data["sections"]) == 7
+        assert len(data["sections"]) == 8
         schedule = next(item for item in data["sections"] if item["id"] == "schedule")
         assert any(field["key"] == "heartbeat_interval_minutes" for field in schedule["fields"])
         assert all("advanced" in field for field in schedule["fields"])
@@ -178,6 +178,7 @@ class TestSettingsApi(ConfigManagerTestBase):
             "relationship",
             "surfing",
             "qzone",
+            "stickers",
         ]
 
     def assert_ok(self, response):

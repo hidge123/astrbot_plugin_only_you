@@ -358,6 +358,28 @@ class PlatformBridge:
         return None
 
     @staticmethod
+    def build_local_image(path: str) -> Any:
+        """Build an ``Image`` component for a **local file** across AstrBot versions.
+
+        Newer AstrBot exposes ``Image.fromFileSystem(path)`` (the canonical local
+        file constructor); older builds only accept ``Image(file=path)``.  Both
+        are attempted and ``None`` is returned when neither is available so the
+        caller can degrade to a text-only reply.
+        """
+        target = str(path or "").strip()
+        if not target:
+            return None
+        factory = getattr(Image, "fromFileSystem", None)
+        if callable(factory):
+            try:
+                component = factory(target)
+                if component is not None:
+                    return component
+            except Exception as exc:  # noqa: BLE001 - fall back to kwargs form
+                logger.debug(f"[OnlyYou] Image.fromFileSystem failed: {exc}")
+        return PlatformBridge._build_media_component(Image, target)
+
+    @staticmethod
     def _append_to_chain(chain: Any, item: Any) -> None:
         """Append a component/text to a ``MessageChain`` across AstrBot versions."""
         try:
@@ -404,11 +426,20 @@ class PlatformBridge:
             return False
         return await self._send_components(umo, [component])
 
-    async def send_image_message(self, umo: str, image_url: str) -> bool:
-        """Send one cover ``Image`` component (``False`` when unsupported/failed)."""
+    async def send_image_message(
+        self, umo: str, image_url: str, from_file: bool = False
+    ) -> bool:
+        """Send one ``Image`` component (URL, or a local file when ``from_file``).
+
+        Local-file stickers use ``Image.fromFileSystem(path)`` when available;
+        failures return ``False`` so the caller can keep the text reply intact.
+        """
         if not umo or not image_url or self.context is None:
             return False
-        component = self._build_media_component(Image, str(image_url))
+        if from_file:
+            component = self.build_local_image(str(image_url))
+        else:
+            component = self._build_media_component(Image, str(image_url))
         if component is None:
             return False
         return await self._send_components(umo, [component])

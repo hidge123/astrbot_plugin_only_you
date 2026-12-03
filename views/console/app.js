@@ -25,7 +25,7 @@
     { label: "角色", pages: ["character"] },
     { pages: ["relations"] },
     { pages: ["memory"] },
-    { pages: ["surfing", "moments"] },
+    { pages: ["surfing", "moments", "stickers"] },
     { label: "系统", pages: ["models", "sessions", "settings"] }
   ];
 
@@ -38,6 +38,7 @@
     memory: { title: "记忆", icon: "memory", file: "page-memory.js" },
     surfing: { title: "冲浪", icon: "surf", file: "page-surfing.js" },
     moments: { title: "动态", icon: "moments", file: "page-moments.js" },
+    stickers: { title: "表情包", icon: "sticker", file: "page-stickers.js" },
     models: { title: "模型", icon: "models", file: "page-models.js" },
     sessions: { title: "机器人接口", icon: "sessions", file: "page-sessions.js" },
     settings: { title: "设置", icon: "settings", file: "page-settings.js" }

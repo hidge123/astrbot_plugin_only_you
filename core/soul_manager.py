@@ -23,6 +23,7 @@ Key concepts after the 2026 refactor:
 """
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -1339,6 +1340,15 @@ class SoulManager:
                 purge(sid)
             except Exception as exc:  # noqa: BLE001 - cache purge is best-effort
                 logger.warning(f"[OnlyYou] purge soul relation cache failed: {exc}")
+        # Optional async cascade hook (per-Soul sticker files / metadata need await).
+        purge_async = getattr(self, "on_soul_deleted_async", None)
+        if callable(purge_async):
+            try:
+                result = purge_async(sid)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as exc:  # noqa: BLE001 - cascade must not block deletion
+                logger.warning(f"[OnlyYou] purge soul dependent data failed: {exc}")
         await self.db.execute("DELETE FROM souls WHERE soul_id = ?", (sid,))
         await self.db.execute("DELETE FROM daily_schedules WHERE soul_id = ?", (sid,))
         await self.db.execute("DELETE FROM memories WHERE soul_id = ?", (sid,))

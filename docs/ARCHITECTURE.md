@@ -16,7 +16,7 @@ OnlyYou 是一个 AstrBot `Star` 插件：在**不接管平台底层**的前提�
 | 决策与状态层 | `state_machine.py`、`roguelite_deck.py`、`schedule_mutator.py`、`atmosphere_reader.py` | 三态门禁、24h 时间轴、输入驱动微调、是否接话 |
 | 能力层 | `memory_manager.py`、`context_budget.py`、`soul_manager.py`、`model_hub.py`、`provider_factory.py`、`user_relation.py`、`surfing/` | 记忆（RAG）、上下文、角色配置、多角色模型（含 Embedding / Rerank）、用户关系、赛博冲浪 |
 | 持久化层 | `storage/db.py`、`core/runtime_state.py`、`souls/*.json` | SQLite 业务表 + 角色 JSON 唯一真源 + 运行态快照 |
-| 控制台 | `core/web_api.py` + `views/console/` | 34 条 Web API 与 9 页无构建 Plugin Pages |
+| 控制台 | `core/web_api.py` + `views/console/` | 36 条 Web API 与 11 页无构建 Plugin Pages |
 
 ```mermaid
 flowchart LR
@@ -70,7 +70,7 @@ OnlyYou/
 ├── requirements.txt
 ├── main.py                      # 插件入口：钩子、门禁、心跳、未读、指令树、生命周期
 ├── core/
-│   ├── config_manager.py         # 运行配置中心：7 大分组 / 默认值 / 钳制 / 旧配置迁移 / 原地热更新
+│   ├── config_manager.py         # 运行配置中心：8 大分组 / 默认值 / 钳制 / 旧配置迁移 / 原地热更新
 │   ├── state_machine.py         # BotState / ActionType / UserTier / StateController 门禁矩阵
 │   ├── roguelite_deck.py        # 24h 时间轴：卡片、SlotInstance、作息曲线、拼接与重排
 │   ├── schedule_mutator.py      # 三重门禁微调、Impact 计算、BUSY 切分 / SLEEP 唤醒 / IDLE 加钟
@@ -84,9 +84,10 @@ OnlyYou/
 │   ├── provider_factory.py      # 唯一触碰 AstrBot Provider 内部结构的封装
 │   ├── platform_bridge.py       # 唤醒决策、平台实例枚举、分段回复、主动消息 / 语音
 │   ├── runtime_state.py         # runtime_state_v1 快照（去重 / 冷却 / ★L3 目标）
-│   ├── web_api.py               # 35 条 Plugin Pages 后端路由
+│   ├── sticker_manager.py        # 按角色隔离的表情包：原图落盘 + SQLite 元数据、标记剥离、多级匹配、LRU 轮换、AI 识图
+│   ├── web_api.py               # 36 条 Plugin Pages 后端路由
 │   └── atmosphere_reader.py     # 群聊 / 私聊防抖、引用/@ 解线团、五维读空气、概率与每小时预算门闸
-├── views/console/               # 10 页控制台（无构建 classic script）
+├── views/console/               # 11 页控制台（无构建 classic script）
 ├── qzone/
 │   ├── client.py                # QQ 空间协议客户端：协议端 Cookie / 手动兜底、g_tk、发删说说、评论、点赞、动态流
 │   └── pipeline.py              # 空间流水线：4 类说说、自己说说评论巡检、好友空间巡访、三层上下文桥接
@@ -94,9 +95,9 @@ OnlyYou/
 │   ├── pipeline.py              # 冲浪流水线（仅 IDLE）
 │   ├── video_vision.py          # 多模态看片评分（role=vision）
 │   └── adapters/                # bilibili.py / douyin.py / base.py
-├── storage/db.py                # aiosqlite（stdlib sqlite3 自动回退）持久化（含 qzone_posts / qzone_interactions）
+├── storage/db.py                # aiosqlite（stdlib sqlite3 自动回退）持久化（含 qzone_posts / qzone_interactions / stickers）
 ├── prompts/templates.py         # 全部 Prompt 模板
-├── tests/                       # 1012 条离线 unittest（零网络）
+├── tests/                       # 1071 条离线 unittest（零网络）
 └── docs/                        # ARCHITECTURE.md / UPGRADE.md
 ```
 
@@ -520,19 +521,63 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 
 ---
 
+### 10.7 表情包（Sticker，按角色隔离）
+
+#### 10.7.1 存储与数据模型
+
+| 层 | 位置 | 说明 |
+| :--- | :--- | :--- |
+| 原图 | `<data dir>/stickers/<safe_soul_id>/<uuid>.<ext>` | 只接受 PNG / JPG / GIF / WebP（魔数校验 + 单张体积上限，默认 5 MB）；GIF / 动态 WebP **按原始二进制落盘，不做 Canvas 重绘**，动图帧完整保留 |
+| 元数据 | SQLite `stickers` | 按 `soul_id` 隔离；`file_path` 存相对路径（跨容器迁移无绝对路径硬编码）；`emotion`（主情绪）/ `meaning`（适用语境）/ `tags_json`（同义词）/ `embedding_json`（可选） |
+| 角色开关 | `souls/<id>.json` 的 `settings.stickers_enabled` | 省略 = 启用；Pages「表情包」页顶部开关唯一入口 |
+| 级联 | `SoulManager.on_soul_deleted_async` | 删除角色时同步删除该角色的 `stickers` 行、原图与空目录 |
+
+`core/sticker_manager.py` 负责校验 / 落盘 / CRUD / 统计 / Prompt 渲染 / 标记解析 / 匹配 / 门闸 / AI 识图，
+所有方法防御式降级（文件、模型、Embedding 任一失败都不抛给聊天管线或 Web API）。
+
+#### 10.7.2 发送链路（inline_tag，默认）
+
+1. `on_llm_request`：该角色启用且有已启用表情包时，按 `emotion` 聚合注入 `[🎨 可用表情包]`
+   （最多 `sticker_inject_max_items` 行；图库超大且配置了 Embedding 角色时按当前消息动态召回）。
+2. 主模型可仅在情绪到位时于回复末尾附带 1 个 `[表情:标签]`。
+3. `on_llm_response`：写入 `SessionBuffer` 前把标记换成可读短痕（如 `（附带表情包：无语）`），
+   下一轮仍记得刚发过什么表情；原始标记保留给装饰阶段消费。
+4. `on_decorating_result`（**先于分段回复与原生 TTS**）：正则剥离 `[表情:x]` / `[表情：x]` /
+   `【表情:x】`；按「精确 emotion / tags → 子串 → Embedding 余弦 ≥ 0.65」多级匹配，
+   同会话最近 `sticker_recent_avoid_count` 张图避开、按 `last_used_at` 加权轮换；
+   命中后保留清理文本并追加本地 `Image`（纯斗图则整条替换为图片）。
+   **无论是否命中 / 是否通过门闸，原始标记一律剥离**，TTS 不会念出标签。
+
+#### 10.7.3 门闸与 post_match 模式
+
+- 单会话冷却 `sticker_cooldown_seconds`（默认 60s）、概率 `sticker_send_probability`（默认 60%）、
+  单条回复最多 1 张、`BUSY_TASK` 默认禁发（`sticker_allow_in_busy` 可开）。
+- `sticker_trigger_mode = post_match` 时不注入清单（零 Prompt 开销），主模型回复完成后按
+  Embedding 余弦 / `decision` 模型从清单选一张，经 `PlatformBridge.send_image_message(...,
+  from_file=True)` 补发；流式输出同样可用。
+
+#### 10.7.4 AI 辅助识图
+
+`stickers/list_and_manage` 的 `ai_tag` 支持待上传 `data_url` 或已入库 `sticker_id`，
+调用角色 `vision` 模型返回 `{emotion, meaning, tags}`；GIF / 动态 WebP 先抽首帧转 PNG Data URL
+（Pillow 缺失时回退原图）。Pages 上传队列支持受控并发 2 的「AI 批量标记」，已入库图库支持
+「仅补全空白字段 / 覆盖重写」两种批量模式。
+
+---
+
 ## 十一、 配置与持久化
 
 ### 11.1 三层配置归属
 
 | 层 | 存放位置 | 内容 |
 | :--- | :--- | :--- |
-| 运行配置（Pages「设置」） | SQLite `plugin_settings["runtime_config"]` | 7 大分组的全部运行参数；保存后原地热更新（心跳唤醒 / 模块 `reload_config`），AstrBot 原生配置面板已退场 |
+| 运行配置（Pages「设置」） | SQLite `plugin_settings["runtime_config"]` | 8 大分组的全部运行参数；保存后原地热更新（心跳唤醒 / 模块 `reload_config`），AstrBot 原生配置面板已退场 |
 | 插件自治设置 | SQLite `plugin_settings` | `default_soul_id`、迁移 flag、`runtime_state_v1`、`group_profiles`、旧全局 `model_config` |
-| 角色配置 | `souls/<soul_id>.json` | 角色卡、行动卡池、多角色模型（含 Embedding / Rerank）、平台绑定、冲浪开关与视频源、QQ 空间开关与备用 Cookie |
+| 角色配置 | `souls/<soul_id>.json` | 角色卡、行动卡池、多角色模型（含 Embedding / Rerank）、平台绑定、冲浪开关与视频源、QQ 空间开关与备用 Cookie、表情包总开关 |
 
 配置项**不得**跨层重复：用户等级/名单、角色冲浪开关、后台视频源、模型配置都不在普通配置里。
 
-### 11.2 `runtime_config` 七大分组
+### 11.2 `runtime_config` 八大分组
 
 配置 Schema 定义在 `core/config_manager.py`（`ConfigSection` / `ConfigField`），Pages「设置」页按
 「常规配置（默认展开）+ 高级参数（默认折叠）」两层渲染。存储分组沿用原 `plugin_config` 嵌套结构，
@@ -547,6 +592,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 | `relationship` | `relationship_config` | L1→L2 自动晋升阈值、好感冷却/日上限/单次增益/减速门槛、群备注与曾用名上限 |
 | `surfing` | `surfing_config` | B站 Cookie、抖音解析接口、聊天视频链接自动看片、直发视频 / 分享附带封面、允许群聊分享、记入记忆最低评分、分享评分 / 冷却、抓取条数、HTTP 超时、热评数、看片兜底分、冲浪历史保留上限 |
 | `qzone` | `qzone_config` | 发说说冷却 / 每日上限 / 触发概率、自动回复评论、自动点赞 / 评论好友、单帖往返上限、巡访冷却、每日评论好友上限、互动最低关系等级 |
+| `stickers` | `stickers_config` | 触发模式（内联标签 / 后置匹配）、发送概率、单会话冷却、繁忙时段开关、防复读窗口、清单注入上限、单张体积上限 |
 
 **热更新契约**：`settings/save` 先在 Schema 层做类型归一化与范围钳制，写入 SQLite 后
 **原地**更新共享配置字典（保持 dict / 分组对象同一引用），再依次调用各模块可选的
@@ -571,6 +617,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 | `surfing_history` | `id` | 已刷视频卡片墙（v3.2.0 增 `snapshots_json` / `danmaku_json` / `matched_preference` / `play_count` / `like_count` / `duration_sec`，旧库幂等 ALTER 补齐） |
 | `qzone_posts` | `id` | QQ 空间说说（`soul_id` / `tid` / `author_uin` / `is_own` / `source_type` / `content` / `created_at`） |
 | `qzone_interactions` | `id` | 空间评论与点赞幂等记录（`action_type` = `REPLY_COMMENT` / `COMMENT_FEED` / `LIKE_FEED` / `IGNORE_COMMENT`；`comment_id` 唯一去重真源） |
+| `stickers` | `id` | 按角色隔离的表情包元数据（`soul_id` / `file_path` 相对路径 / `mime_type` / `file_size` / `emotion` / `meaning` / `tags_json` / `embedding_json` / `enabled` / `use_count` / `last_used_at`） |
 
 ### 11.4 `plugin_settings` 关键键
 
@@ -578,7 +625,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 
 ---
 
-## 十二、 Web API（35 条）
+## 十二、 Web API（36 条）
 
 - 挂载：`context.register_web_api`，实际路径 **`/api/plug/astrbot_plugin_only_you/<route>`**，与 Dashboard 同端口、同 JWT 体系。
 - 信封：成功 `{status:"ok", message, data}`；失败 `{status:"error", message, data:{code}}`。
@@ -590,7 +637,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 | 日程与卡片（6） | `schedule/reroll`、`schedule/force_state`、`cards/list`、`cards/save`、`cards/delete`、`cards/ai_generate` |
 | 角色卡（4） | `card/schema`、`card/save`、`card/ai_generate`、`card/preview_prompt` |
 | 关系与记忆（4） | `users/list`、`users/update`、`memories/list`、`memories/mutate` |
-| 冲浪 / 空间 / 概览（3） | `surfing/list_and_trigger`、`qzone/list_and_trigger`、`dashboard/overview` |
+| 冲浪 / 空间 / 表情包 / 概览（4） | `surfing/list_and_trigger`、`qzone/list_and_trigger`、`stickers/list_and_manage`、`dashboard/overview` |
 | 模型（4） | `models/sources`、`models/list`、`models/config`、`models/test` |
 | 机器人接口（5） | `sessions/default_soul`、`sessions/platforms`、`sessions/bind_platform`、`sessions/unbind_platform`、`sessions/clear_memory` |
 
@@ -598,7 +645,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 
 `souls/import_persona` 支持两种导入模式（`mode`）：`new`（默认）新建一个 Soul；`regenerate` 只重写 `target_soul_id` 对应角色的**角色卡**，该 Soul 的 `model_config`、`bound_platforms`、`settings`、行动卡池与今日时间轴保持不变，未随本次导入上传头像时保留原头像。`regenerate` 模式下 `auto_generate_cards` 默认 `false`，只有显式传 `true` 才重抽卡池并重排今日时间轴；AI 整卡生成失败时返回错误并保留原角色卡，不会静默退回基础卡。两种模式下 `target_soul_id` 已存在时都会保留该 Soul 的 `model_config` / `bound_platforms` / `settings`，只替换角色卡（以及显式要求重抽时的行动卡池）。
 
-控制台 `views/console/` 为无构建 classic script：`index.html` + `style.css` + `app.js`（bridge / hash 路由 / `isDirty` 守卫）+ `icons.js` + `charts.js` + 10 个 `page-*.js` + `mock.js`（`?mock=1` 离线预览）。页面为概览、日程、角色卡、关系与群聊、记忆、冲浪、动态、模型、机器人接口、设置。
+控制台 `views/console/` 为无构建 classic script：`index.html` + `style.css` + `app.js`（bridge / hash 路由 / `isDirty` 守卫）+ `icons.js` + `charts.js` + 11 个 `page-*.js` + `mock.js`（`?mock=1` 离线预览）。页面为概览、日程、角色卡、关系与群聊、记忆、冲浪、动态、表情包、模型、机器人接口、设置。
 
 `qzone/list_and_trigger`（GET/POST）承载 Pages「动态」页：GET 返回 `{posts, interactions, status:{enabled, credentials, onebot:{bound,app,version,uin,can_post,can_delete,verified}, can_publish, publish_channel, patrol_available, publish_blocked_reason, gates, switches, counts}, qzone_enabled, manual_cookie_saved, manual_uin, source_types}`；POST `action` 支持 `toggle_qzone` / `save_credentials` / `test_connection`（额外返回 `onebot` 能力）/ `draft` / `publish` / `delete` / `check`（`check` 只巡检互动，不触发发说说）；`publish` / `delete` 的响应带 `via: onebot|cookie` 说明实际通道。
 
@@ -607,7 +654,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 ## 十三、 测试与验证
 
 ```bash
-python3 -m unittest discover -s tests -v      # 1012 条，全部离线、零网络
+python3 -m unittest discover -s tests -v      # 1071 条，全部离线、零网络
 python3 -m compileall -q core storage surfing qzone prompts main.py
 node --check views/console/*.js
 ```
@@ -628,7 +675,7 @@ node --check views/console/*.js
 | `test_web_api.py` / `test_v26_api.py` | 35 路由信封与 payload |
 | `test_js_syntax.py` | 控制台脚本语法与 `index.html` 清单 |
 
-改动以下契约时必须同步测试：时间轴不变量、`ActionType` 固定护甲、`settle_busy_block` 单次结算、未读定义、Soul JSON 真源与 revision 裁决、记忆时间 / 事件时间锚点、记忆分类与去重 / Supersede、召回门槛与 T3 晋升门闸、身份归一与好感曲线、主动对话节奏与反反复读、读空气概率/预算门闸、主动回复开关、配置文件热更新与 35 条路由形状、空间评论幂等与单帖往返上限、空间→聊天摘要槽的 TTL / 容量。
+改动以下契约时必须同步测试：时间轴不变量、`ActionType` 固定护甲、`settle_busy_block` 单次结算、未读定义、Soul JSON 真源与 revision 裁决、记忆时间 / 事件时间锚点、记忆分类与去重 / Supersede、召回门槛与 T3 晋升门闸、身份归一与好感曲线、主动对话节奏与反反复读、读空气概率/预算门闸、主动回复开关、配置文件热更新与 36 条路由形状、空间评论幂等与单帖往返上限、空间→聊天摘要槽的 TTL / 容量。
 
 ---
 
