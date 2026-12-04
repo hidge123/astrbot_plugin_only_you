@@ -89,6 +89,27 @@ def _relative_time_text(timestamp: Any, now: Optional[float] = None) -> str:
     return f"{int(diff // 86400)}天前"
 
 
+def contains_inflight_tool_context(contexts: Any) -> bool:
+    """Whether ``req.contexts`` already carries an in-progress tool-call round.
+
+    AstrBot's agent loop can re-enter the request hook while tool messages are
+    still in flight.  ``apply_context_and_memory_budget`` must never clear such a
+    context list: that would drop the pending ``tool_calls`` / ``tool`` messages
+    and break the current turn's multi-step tool calling.
+    """
+    if not isinstance(contexts, (list, tuple)):
+        return False
+    for item in contexts:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip().lower()
+        if role == "tool":
+            return True
+        if item.get("tool_calls"):
+            return True
+    return False
+
+
 @dataclass
 class BufferedMessage:
     """Single message entry in the plugin-managed sliding window."""
@@ -1333,6 +1354,152 @@ class ContextBudgetManager:
             window_peers_block=window_peers_block,
         )
 
+    async def recall_for_tool(
+        self,
+        soul: SoulProfile,
+        user: UserProfile,
+        query_text: str,
+        only_current_user: bool = False,
+        limit: int = 5,
+        umo: str = "",
+    ) -> dict[str, Any]:
+        """Explicit deep recall used by the ``onlyyou_recall_memory`` tool.
+
+        Reuses the same hybrid retrieval (dense + BM25 + tier buckets), the same
+        optional rerank step and the same relevance gates as the per-turn memory
+        injection; only the output shape differs (Top-N readable lines instead of
+        a System-Prompt block).
+        """
+        query = str(query_text or "").strip()
+        if not query:
+            return {"query": "", "lines": [], "items": [], "count": 0}
+        soul_id = str(getattr(soul, "soul_id", "") or "")
+        if not soul_id:
+            return {"query": query, "lines": [], "items": [], "count": 0}
+        enriched = (
+            self._build_recall_query(umo, user, query) if umo else query
+        )
+        query_vector = await self._embed_query(enriched, soul)
+        target_uid = ""
+        if only_current_user:
+            target_uid = str(getattr(user, "global_uid", "") or "")
+
+        manager = self.memory_manager
+        candidates: list[Any] = []
+        retriever = getattr(manager, "retrieve_hybrid_candidates", None)
+        if callable(retriever):
+            try:
+                candidates = await retriever(
+                    soul_id=soul_id,
+                    user_id=target_uid or None,
+                    query_text=enriched,
+                    query_embedding=query_vector or None,
+                    limit=self.max_recall_candidates,
+                )
+            except Exception as exc:  # noqa: BLE001 - fall through to the legacy pool
+                logger.warning(f"[OnlyYou] tool memory hybrid recall failed: {exc}")
+        if not candidates:
+            fallback = getattr(manager, "retrieve_candidates", None)
+            if callable(fallback):
+                try:
+                    candidates = await fallback(
+                        soul_id=soul_id, user_id=target_uid or None
+                    )
+                except Exception as exc:  # noqa: BLE001 - memory is best effort
+                    logger.warning(f"[OnlyYou] tool memory retrieve failed: {exc}")
+        if umo:
+            candidates = [
+                mem
+                for mem in candidates
+                if not self._is_recent_window_duplicate(umo, mem, time.time())
+            ]
+        if not candidates:
+            return {"query": query, "lines": [], "items": [], "count": 0}
+
+        sem_scores = await self._semantic_scores(
+            enriched, candidates, query_vector, soul
+        )
+        now = time.time()
+        scored: list[tuple[float, float, Any]] = []
+        for mem in candidates:
+            sem_score = float(sem_scores.get(mem.id, 0.0))
+            event_ts = int(
+                getattr(mem, "effective_event_at", 0) or mem.created_at or now
+            )
+            days_old = max(0.0, (now - max(0, event_ts)) / 86400.0)
+            recency_score = math.exp(-0.15 * days_old)
+            imp_score = max(1, min(10, int(mem.importance))) / 10.0
+            weight_sum = (
+                self.recall_semantic_weight
+                + self.recall_recency_weight
+                + self.recall_importance_weight
+            ) or (SEMANTIC_WEIGHT + RECENCY_WEIGHT + IMPORTANCE_WEIGHT)
+            total_score = (
+                self.recall_semantic_weight * sem_score
+                + self.recall_recency_weight * recency_score
+                + self.recall_importance_weight * imp_score
+            ) / weight_sum
+            if total_score < self.min_recall_score:
+                continue
+            if sem_score < self.min_semantic_score:
+                continue
+            scored.append((total_score, sem_score, mem))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        selected = scored[: max(1, int(limit))]
+        if not selected:
+            return {"query": query, "lines": [], "items": [], "count": 0}
+
+        reinforce = getattr(manager, "reinforce_memories", None)
+        if callable(reinforce):
+            try:
+                result = reinforce(
+                    [mem.id for _total, _sem, mem in selected],
+                    sem_scores={mem.id: sem for _total, sem, mem in selected},
+                )
+                if inspect.isawaitable(result):
+                    await result
+            except TypeError:
+                result = reinforce([mem.id for _total, _sem, mem in selected])
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as exc:  # noqa: BLE001 - best effort
+                logger.debug(f"[OnlyYou] tool recall reinforce failed: {exc}")
+
+        lines: list[str] = []
+        items: list[dict[str, Any]] = []
+        for total_score, sem_score, mem in selected:
+            if mem.memory_tier == MemoryTier.CORE:
+                tag = "核心记忆"
+            elif mem.memory_tier == MemoryTier.RECENT:
+                tag = "近期记忆"
+            else:
+                tag = "瞬时记忆"
+            type_label = MEMORY_TYPE_LABELS.get(
+                normalize_memory_type(getattr(mem, "memory_type", "episode")), ""
+            )
+            header = f"[{tag}"
+            if type_label:
+                header += f" · {type_label}"
+            anchor = describe_time_anchor(
+                int(getattr(mem, "effective_event_at", 0) or mem.created_at), now
+            )
+            if anchor:
+                header += f" · 形成于 {anchor}"
+            header += "]"
+            lines.append(f"{header} {mem.content}")
+            items.append(
+                {
+                    "id": mem.id,
+                    "memory_tier": mem.memory_tier,
+                    "content": mem.content,
+                    "score": round(float(total_score), 4),
+                    "semantic_score": round(float(sem_score), 4),
+                    "anchor": anchor,
+                    "line": lines[-1],
+                }
+            )
+        return {"query": query, "lines": lines, "items": items, "count": len(lines)}
+
     async def apply_context_and_memory_budget(
         self,
         event: Any,
@@ -1348,6 +1515,20 @@ class ContextBudgetManager:
         """
         umo = getattr(event, "unified_msg_origin", "") or "default_umo"
         query_text = getattr(event, "message_str", "") or getattr(req, "prompt", "") or ""
+
+        # v3.2: defensive re-entry guard — a tool-call round may re-enter this hook
+        # with ``role="tool"`` / ``tool_calls`` contexts still in flight.  Clearing
+        # them or re-injecting the whole prompt block would corrupt the turn.
+        if contains_inflight_tool_context(getattr(req, "contexts", None)):
+            logger.debug(
+                "[OnlyYou] context takeover skipped: in-flight tool-call context"
+            )
+            return {
+                "window_count": 0,
+                "recalled_ids": [],
+                "injected_chars": 0,
+                "skipped": "tool_reentry",
+            }
 
         # =====================================================================
         # 第零步：角色卡接管 AstrBot 原生 Persona 段（必须先于三态/记忆注入）

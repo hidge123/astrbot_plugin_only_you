@@ -70,7 +70,7 @@ OnlyYou/
 ├── requirements.txt
 ├── main.py                      # 插件入口：钩子、门禁、心跳、未读、指令树、生命周期
 ├── core/
-│   ├── config_manager.py         # 运行配置中心：8 大分组 / 默认值 / 钳制 / 旧配置迁移 / 原地热更新
+│   ├── config_manager.py         # 运行配置中心：9 大分组 / 默认值 / 钳制 / 旧配置迁移 / 原地热更新
 │   ├── state_machine.py         # BotState / ActionType / UserTier / StateController 门禁矩阵
 │   ├── roguelite_deck.py        # 24h 时间轴：卡片、SlotInstance、作息曲线、拼接与重排
 │   ├── schedule_mutator.py      # 三重门禁微调、Impact 计算、BUSY 切分 / SLEEP 唤醒 / IDLE 加钟
@@ -85,6 +85,7 @@ OnlyYou/
 │   ├── platform_bridge.py       # 唤醒决策、平台实例枚举、分段回复、主动消息 / 语音
 │   ├── runtime_state.py         # runtime_state_v1 快照（去重 / 冷却 / ★L3 目标）
 │   ├── sticker_manager.py        # 按角色隔离的表情包：原图落盘 + SQLite 元数据、标记剥离、多级匹配、LRU 轮换、AI 识图
+│   ├── agent_tools.py            # Agent 函数工具集：ToolSet 回合级克隆/裁剪 + 表情包/记忆/日程/空间五工具
 │   ├── web_api.py               # 36 条 Plugin Pages 后端路由
 │   └── atmosphere_reader.py     # 群聊 / 私聊防抖、引用/@ 解线团、五维读空气、概率与每小时预算门闸
 ├── views/console/               # 11 页控制台（无构建 classic script）
@@ -97,7 +98,7 @@ OnlyYou/
 │   └── adapters/                # bilibili.py / douyin.py / base.py
 ├── storage/db.py                # aiosqlite（stdlib sqlite3 自动回退）持久化（含 qzone_posts / qzone_interactions / stickers）
 ├── prompts/templates.py         # 全部 Prompt 模板
-├── tests/                       # 1071 条离线 unittest（零网络）
+├── tests/                       # 1113 条离线 unittest（零网络）
 └── docs/                        # ARCHITECTURE.md / UPGRADE.md
 ```
 
@@ -535,10 +536,15 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 `core/sticker_manager.py` 负责校验 / 落盘 / CRUD / 统计 / Prompt 渲染 / 标记解析 / 匹配 / 门闸 / AI 识图，
 所有方法防御式降级（文件、模型、Embedding 任一失败都不抛给聊天管线或 Web API）。
 
-#### 10.7.2 发送链路（inline_tag，默认）
+#### 10.7.2 发送链路（tool_call 默认，另有 inline_tag / post_match）
 
-1. `on_llm_request`：该角色启用且有已启用表情包时，按 `emotion` 聚合注入 `[🎨 可用表情包]`
-   （最多 `sticker_inject_max_items` 行；图库超大且配置了 Embedding 角色时按当前消息动态召回）。
+默认的 `tool_call` 模式由 `core/agent_tools.py` 驱动：`on_llm_request` 只在本轮工具可见时注入
+`[🎨 可用表情包（供 onlyyou_send_sticker 工具挑选）]`（最多 `sticker_inject_max_items` 行；
+图库超大且配置了 Embedding 角色时按当前消息动态召回），模型按需调用工具，不再输出内联标记。
+
+旧版 `inline_tag` 链路如下（仍保留兼容）：
+
+1. `on_llm_request`：该角色启用且有已启用表情包时，按 `emotion` 聚合注入 `[🎨 可用表情包]`。
 2. 主模型可仅在情绪到位时于回复末尾附带 1 个 `[表情:标签]`。
 3. `on_llm_response`：写入 `SessionBuffer` 前把标记换成可读短痕（如 `（附带表情包：无语）`），
    下一轮仍记得刚发过什么表情；原始标记保留给装饰阶段消费。
@@ -556,6 +562,9 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 
 - 单会话冷却 `sticker_cooldown_seconds`（默认 60s）、概率 `sticker_send_probability`（默认 60%）、
   单条回复最多 1 张、`BUSY_TASK` 默认禁发（`sticker_allow_in_busy` 可开）。
+- `sticker_trigger_mode = tool_call`（默认）：工具调用即发图；流式回合立即发，非流式回合默认在
+  文字回复之后由 `on_decorating_result` 追加图片（`sticker_tool_send_timing = after_text | immediate`）。
+  同一轮最多调用 1 次，概率 / 冷却 / 繁忙门闸与 inline 模式一致。
 - `sticker_trigger_mode = post_match` 时不注入清单（零 Prompt 开销），主模型回复完成后按
   Embedding 余弦 / `decision` 模型从清单选一张，经 `PlatformBridge.send_image_message(...,
   from_file=True)` 补发；该模式保留流式输出，是流式平台的首选。
@@ -567,6 +576,28 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 （Pillow 缺失时回退原图）。Pages 上传队列支持受控并发 2 的「AI 批量标记」，已入库图库支持
 「仅补全空白字段 / 覆盖重写」两种批量模式。
 
+### 10.8 Agent 函数工具集（v3.2）
+
+`core/agent_tools.py` 把五项高价值交互升级为 AstrBot 原生 `@filter.llm_tool` 工具：
+
+| 工具 | 可用条件 | 关键约束 |
+| :--- | :--- | :--- |
+| `onlyyou_send_sticker` | 总开关 + 单项开关、`sticker_trigger_mode=tool_call`、角色图库非空、非繁忙、未冷却 | 单轮 1 次；概率门闸 / LRU 轮换；流式立即发图，非流式默认 `after_text` 暂存后由装饰阶段追加 |
+| `onlyyou_recall_memory` | 总开关 + 单项开关 + 分级记忆开启 | 复用混合召回 + Embedding + Rerank，Top 5；单轮 2 次；仅当前 Soul 作用域 |
+| `onlyyou_save_memory` | 同上 | 统一写 Tier 2（`importance` 钳制 1~8），绝不直写 T3；单轮 2 条；绑定当前发言人 `global_uid` |
+| `onlyyou_get_schedule` | 总开关 + 单项开关 | 输出今日 24h 时间轴、当前块进度、已完成繁忙成果与「接下来」 |
+| `onlyyou_publish_qzone` | 总开关 + 单项开关、空间开启、IDLE、关系等级 ≥ `tool_publish_qzone_min_tier`、每日上限/冷却通过 | 单轮 1 条、20~120 字纯文字、`source_type=AGENT_TOOL`；发布后落库并写 T1 / 空间摘要 |
+
+**按回合安全裁剪**：`@filter.llm_tool` 是插件级静态注册，`prepare_request_tools` 在
+`on_llm_request` 阶段对 `req.func_tool` 做回合级浅拷贝（优先 `get_full_tool_set()`，否则
+`copy.copy` + 复制 `tools` 容器），只移除本轮不可用的 `onlyyou_*` 工具，**绝不修改全局共享
+ToolSet**，也不触碰 MCP / 内置 / 子 Agent 工具。
+
+**防污染**：`ContextBudgetManager` 在 `req.contexts.clear()` 前检测 `role="tool"` 或
+`tool_calls`，命中即跳过整段上下文接管（`skipped=tool_reentry`），避免框架子步骤重入时
+误清本轮进行中的工具调用上下文。所有工具计数器存在 `event` extras（回合级），失败只降级为
+一句中文工具结果，绝不向 AgentRunner 抛异常。
+
 ---
 
 ## 十一、 配置与持久化
@@ -575,13 +606,13 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 
 | 层 | 存放位置 | 内容 |
 | :--- | :--- | :--- |
-| 运行配置（Pages「设置」） | SQLite `plugin_settings["runtime_config"]` | 8 大分组的全部运行参数；保存后原地热更新（心跳唤醒 / 模块 `reload_config`），AstrBot 原生配置面板已退场 |
+| 运行配置（Pages「设置」） | SQLite `plugin_settings["runtime_config"]` | 9 大分组的全部运行参数；保存后原地热更新（心跳唤醒 / 模块 `reload_config`），AstrBot 原生配置面板已退场 |
 | 插件自治设置 | SQLite `plugin_settings` | `default_soul_id`、迁移 flag、`runtime_state_v1`、`group_profiles`、旧全局 `model_config` |
 | 角色配置 | `souls/<soul_id>.json` | 角色卡、行动卡池、多角色模型（含 Embedding / Rerank）、平台绑定、冲浪开关与视频源、QQ 空间开关与备用 Cookie、表情包总开关 |
 
 配置项**不得**跨层重复：用户等级/名单、角色冲浪开关、后台视频源、模型配置都不在普通配置里。
 
-### 11.2 `runtime_config` 八大分组
+### 11.2 `runtime_config` 九大分组
 
 配置 Schema 定义在 `core/config_manager.py`（`ConfigSection` / `ConfigField`），Pages「设置」页按
 「常规配置（默认展开）+ 高级参数（默认折叠）」两层渲染。存储分组沿用原 `plugin_config` 嵌套结构，
@@ -596,7 +627,8 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 | `relationship` | `relationship_config` | L1→L2 自动晋升阈值、好感冷却/日上限/单次增益/减速门槛、群备注与曾用名上限 |
 | `surfing` | `surfing_config` | B站 Cookie、抖音解析接口、聊天视频链接自动看片、直发视频 / 分享附带封面、允许群聊分享、记入记忆最低评分、分享评分 / 冷却、抓取条数、HTTP 超时、热评数、看片兜底分、冲浪历史保留上限 |
 | `qzone` | `qzone_config` | 发说说冷却 / 每日上限 / 触发概率、自动回复评论、自动点赞 / 评论好友、单帖往返上限、巡访冷却、每日评论好友上限、互动最低关系等级 |
-| `stickers` | `stickers_config` | 触发模式（内联标签 / 后置匹配）、发送概率、单会话冷却、繁忙时段开关、防复读窗口、清单注入上限、单张体积上限 |
+| `stickers` | `stickers_config` | 触发模式（Agent 工具 / 后置匹配 / 内联标签）、发送概率、单会话冷却、繁忙时段开关、防复读窗口、清单注入上限、单张体积上限 |
+| `agent_tools` | `agent_tools_config` | Agent 工具集总开关与逐项开关（表情包 / 检索记忆 / 记下记忆 / 查日程 / 发说说）、表情包发出顺序、发说说最低关系等级 |
 
 **热更新契约**：`settings/save` 先在 Schema 层做类型归一化与范围钳制，写入 SQLite 后
 **原地**更新共享配置字典（保持 dict / 分组对象同一引用），再依次调用各模块可选的

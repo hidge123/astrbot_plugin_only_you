@@ -583,6 +583,7 @@ QZONE_SOURCE_LABELS = {
     "PERSONA_MOMENT": "日常碎碎念",
     "MEMORY_ECHO": "生活感悟",
     "MANUAL": "手动发布",
+    "AGENT_TOOL": "聊嗨随发",
     "FRIEND_FEED": "好友说说",
 }
 
@@ -593,6 +594,14 @@ QZONE_SOURCE_LABELS = {
 STICKER_PROMPT_BLOCK = """[🎨 可用表情包]
 仅在情绪非常到位、确实适合配图时，才可在回复末尾附带最多 1 个 `[表情:标签名]`。
 普通平淡对话不要发；不要自造清单外的标签；标签必须与该轮语气一致。
+{sticker_lines}"""
+
+#: Agent 工具模式（`tool_call`）注入的极简表情清单：教模型调用工具，而不是写标记。
+STICKER_TOOL_PROMPT_BLOCK = """[🎨 可用表情包（供 onlyyou_send_sticker 工具挑选）]
+当你觉得此刻情绪非常到位、配一张图能显著增强表达时，可以调用 `onlyyou_send_sticker` 工具发一张表情包：
+- `emotion` 从下面的情绪清单里挑最贴切的一个（不要自造清单外的标签）；
+- 普通平淡对话、严肃内容、信息性回答不要发；
+- 工具会自行决定是否真正发出，你不需要在文字里写任何 `[表情:xxx]` 标记，也不要向用户解释工具调用。
 {sticker_lines}"""
 
 #: 单张 / 批量 AI 辅助识图标记。

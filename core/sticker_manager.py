@@ -329,8 +329,10 @@ class StickerManager:
 
     @property
     def trigger_mode(self) -> str:
-        value = str(self.cfg.get("sticker_trigger_mode") or "inline_tag").strip().lower()
-        return value if value in ("inline_tag", "post_match") else "inline_tag"
+        value = str(self.cfg.get("sticker_trigger_mode") or "tool_call").strip().lower()
+        if value in ("inline_tag", "post_match", "tool_call"):
+            return value
+        return "tool_call"
 
     @property
     def send_probability(self) -> int:
@@ -850,10 +852,16 @@ class StickerManager:
         query_text: str = "",
         umo: Optional[str] = None,
     ) -> str:
-        """Render the aggregated ``[🎨 可用表情包]`` system-prompt block."""
+        """Render the per-mode sticker catalogue for the System Prompt.
+
+        * ``tool_call``  -> the tool-call catalogue (``STICKER_TOOL_PROMPT_BLOCK``);
+        * ``inline_tag`` -> the legacy ``[表情:标签]`` catalogue;
+        * ``post_match`` -> empty (the reply is matched after generation).
+        """
         if soul is None or not self.is_enabled(soul):
             return ""
-        if self.trigger_mode != "inline_tag":
+        mode = self.trigger_mode
+        if mode == "post_match":
             # `post_match` explicitly trades the prompt block for a post-reply
             # semantic match, so the model must not be told to emit markers.
             return ""
@@ -879,7 +887,12 @@ class StickerManager:
                 lines.append(f"- {emotion}{suffix}")
         if not lines:
             return ""
-        return templates.STICKER_PROMPT_BLOCK.format(sticker_lines="\n".join(lines))
+        template = (
+            templates.STICKER_TOOL_PROMPT_BLOCK
+            if mode == "tool_call"
+            else templates.STICKER_PROMPT_BLOCK
+        )
+        return template.format(sticker_lines="\n".join(lines))
 
     @staticmethod
     def _representative_meaning(items: list[dict[str, Any]]) -> str:
@@ -1083,6 +1096,80 @@ class StickerManager:
         if probability < 100 and chooser.random() * 100.0 >= probability:
             return "probability"
         return ""
+
+    def tool_gate_reason(
+        self,
+        soul: Any,
+        umo: str,
+        action_type: Any = None,
+    ) -> str:
+        """Cheap availability check for the ``onlyyou_send_sticker`` tool.
+
+        Unlike :meth:`gate_reason` this never rolls the send-probability dice, so the
+        tool can be offered to the model without consuming a chance.
+        """
+        if soul is None or not self.is_enabled(soul):
+            return "disabled"
+        if self.trigger_mode != "tool_call":
+            return "mode"
+        if self._is_busy(action_type) and not self.allow_in_busy:
+            return "busy"
+        key = self._session_key(str(getattr(soul, "soul_id", "") or ""), umo)
+        cooldown = self.cooldown_seconds
+        if cooldown > 0:
+            last = float(self._last_sent_ts.get(key, 0.0) or 0.0)
+            if last > 0 and (time.time() - last) < cooldown:
+                return "cooldown"
+        return ""
+
+    async def select_sticker_for_tool(
+        self,
+        soul: Any,
+        umo: str,
+        emotion: Any,
+        context_hint: Any = "",
+        action_type: Any = None,
+        rows: Optional[list[dict[str, Any]]] = None,
+        rng: Optional[random.Random] = None,
+    ) -> dict[str, Any]:
+        """Tool-mode sticker selection: gate, match label/hint, then pick (no send).
+
+        Returns ``{"sticker": row|None, "skipped": reason, "emotion": label}``.  The
+        caller sends the image (immediately or after the text) and then calls
+        :meth:`confirm_sent`, so a failed chain never pollutes usage stats.
+        """
+        label = _clean_text(emotion, MAX_EMOTION_CHARS)
+        result: dict[str, Any] = {"sticker": None, "skipped": "", "emotion": label}
+        if not label:
+            result["skipped"] = "empty_emotion"
+            return result
+        reason = self.gate_reason(soul, umo, action_type=action_type, rng=rng)
+        if reason:
+            result["skipped"] = reason
+            return result
+        soul_id = str(getattr(soul, "soul_id", "") or "")
+        if not soul_id:
+            result["skipped"] = "missing_soul"
+            return result
+        all_rows = rows if rows is not None else await self.list_stickers(
+            soul_id, enabled_only=True
+        )
+        if not all_rows:
+            result["skipped"] = "empty_library"
+            return result
+        candidates = [label]
+        hint = _clean_text(context_hint, MAX_MEANING_CHARS)
+        if hint and hint != label:
+            candidates.append(hint)
+        for candidate in candidates:
+            row = await self.match_sticker(
+                soul, umo, candidate, rows=all_rows, rng=rng
+            )
+            if row is not None:
+                result["sticker"] = row
+                return result
+        result["skipped"] = "no_match"
+        return result
 
     def _lexical_match_score(self, row: dict[str, Any], label: str) -> int:
         target = _clean_text(label, MAX_EMOTION_CHARS).lower()

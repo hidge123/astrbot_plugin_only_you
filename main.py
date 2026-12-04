@@ -102,6 +102,12 @@ except ImportError:
             return _dec
 
         @staticmethod
+        def llm_tool(*args, **kwargs):
+            def _dec(fn):
+                return fn
+            return _dec
+
+        @staticmethod
         def command(*args, **kwargs):
             def _dec(fn):
                 return fn
@@ -163,6 +169,7 @@ except ImportError:
             self.chain.append(Plain(text))
             return self
 
+from .core.agent_tools import AgentToolKit
 from .core.atmosphere_reader import AtmosphereReader, build_atmosphere_decision_payload
 from .core.config_manager import PluginConfigManager
 from .core.context_budget import ContextBudgetManager, SessionBuffer
@@ -814,6 +821,8 @@ class OnlyYouPlugin(Star):
             plugin_config=self.config,
             data_dir=data_dir,
         )
+        # v3.2: Agent 函数工具集（@filter.llm_tool 的业务实现 + 按回合裁剪 ToolSet）。
+        self.agent_tools = AgentToolKit(self)
         self.web_api = OnlyYouWebAPI(plugin=self)
         self.web_api.register_routes()
 
@@ -3730,7 +3739,8 @@ class OnlyYouPlugin(Star):
             current = str(getattr(req, "system_prompt", "") or "")
             directive = (
                 "【最高优先级】你是角色本人，直接输出要发给对方的中文口语回复；"
-                "禁止输出任何思考过程、分析、计划、英文说明、工具说明或对背景资料的解释。\n\n"
+                "禁止向用户输出思考过程、分析、计划、英文说明，也不要解释工具调用；"
+                "需要调用工具时正常调用即可。\n\n"
             )
             req.system_prompt = (directive + current + "\n\n" + block).strip()
         except Exception as exc:  # noqa: BLE001 - a read-only request degrades
@@ -3794,9 +3804,15 @@ class OnlyYouPlugin(Star):
         turn** (no catalogue, no marker expected) instead of forcing the platform
         out of streaming; ``post_match`` mode remains the supported way to send
         stickers without giving up streaming.
+
+        ``tool_call`` mode is handled by :class:`AgentToolKit.prepare_request_tools`
+        (tool catalogue + per-turn ToolSet pruning), so this legacy inline pass is a
+        no-op there.
         """
         manager = self._sticker_manager()
         if manager is None:
+            return
+        if manager.trigger_mode == "tool_call":
             return
         if self._turn_streaming_enabled(event, umo):
             logger.debug(
@@ -3955,6 +3971,107 @@ class OnlyYouPlugin(Star):
                 sticker.get("emotion"),
             )
 
+    # ==========================================================================
+    # 2c. Agent 函数工具（@filter.llm_tool）
+    #     静态注册 + 回合级动态裁剪：prepare_request_tools 会把本轮不可用的
+    #     onlyyou_* 工具从 req.func_tool 的副本里移除，业务逻辑统一在
+    #     core/agent_tools.py，避免主入口膨胀。
+    # ==========================================================================
+    def _agent_toolkit(self) -> Any:
+        return getattr(self, "agent_tools", None)
+
+    @filter.llm_tool(name="onlyyou_send_sticker")
+    async def agent_tool_send_sticker(
+        self,
+        event: AstrMessageEvent,
+        emotion: str = "",
+        context_hint: str = "",
+    ) -> str:
+        """发送一张表情包来表达此刻的情绪。
+
+        Args:
+            emotion(string): 想表达的情绪标签，从系统提示的可用表情清单里挑选（如 无语 / 开心）
+            context_hint(string): 可选，一句话说明当下语境，用于在同标签多图或近义标签间精准匹配
+        """
+        toolkit = self._agent_toolkit()
+        if toolkit is None:
+            return "表情包工具当前不可用，请直接用文字回复。"
+        return await toolkit.send_sticker(event, emotion, context_hint)
+
+    @filter.llm_tool(name="onlyyou_recall_memory")
+    async def agent_tool_recall_memory(
+        self,
+        event: AstrMessageEvent,
+        query: str = "",
+        only_current_user: bool = False,
+    ) -> str:
+        """主动深度检索与当前话题相关的长期记忆。
+
+        Args:
+            query(string): 想回忆的关键事件、话题或关键词
+            only_current_user(boolean): 是否只检索与当前对话对象有关的记忆，默认 false（检索当前角色全部相关记忆）
+        """
+        toolkit = self._agent_toolkit()
+        if toolkit is None:
+            return "记忆检索工具当前不可用。"
+        return await toolkit.recall_memory(event, query, only_current_user)
+
+    @filter.llm_tool(name="onlyyou_save_memory")
+    async def agent_tool_save_memory(
+        self,
+        event: AstrMessageEvent,
+        content: str = "",
+        memory_type: str = "episode",
+        keywords: str = "",
+        importance: int = 6,
+    ) -> str:
+        """当场记下重要信息、偏好或约定，方便以后想起。
+
+        Args:
+            content(string): 高度概括的一句话事实，尽量简短（受单条记忆字数上限约束）
+            memory_type(string): 记忆类型：profile（长期偏好/身份）/ relationship（关系共识/约定）/ state（近期状态）/ episode（值得记住的事），默认 episode
+            keywords(string): 可选，逗号分隔的检索关键词
+            importance(number): 重要度 1~8，默认 6（越高越容易被以后想起，但不会直写核心记忆）
+        """
+        toolkit = self._agent_toolkit()
+        if toolkit is None:
+            return "记忆写入工具当前不可用。"
+        return await toolkit.save_memory(
+            event, content, memory_type, keywords, importance
+        )
+
+    @filter.llm_tool(name="onlyyou_get_schedule")
+    async def agent_tool_get_schedule(
+        self,
+        event: AstrMessageEvent,
+        include_completed: bool = True,
+    ) -> str:
+        """查询自己今天的 24 小时日程，回答「待会儿干嘛 / 今晚几点睡」之类的问题。
+
+        Args:
+            include_completed(boolean): 是否包含已结束时间块的繁忙成果，默认 true
+        """
+        toolkit = self._agent_toolkit()
+        if toolkit is None:
+            return "日程查询工具当前不可用。"
+        return await toolkit.get_schedule(event, include_completed)
+
+    @filter.llm_tool(name="onlyyou_publish_qzone")
+    async def agent_tool_publish_qzone(
+        self,
+        event: AstrMessageEvent,
+        content: str = "",
+    ) -> str:
+        """在聊得开心时主动发一条 QQ 空间说说（公开可见）。
+
+        Args:
+            content(string): 20~120 字的第一人称纯文字说说，不要包含私聊隐私、用户裸 ID 或敏感信息
+        """
+        toolkit = self._agent_toolkit()
+        if toolkit is None:
+            return "空间发布工具当前不可用。"
+        return await toolkit.publish_qzone(event, content)
+
     @filter.on_llm_request()
     async def on_llm_request_hook(self, event: AstrMessageEvent, req: ProviderRequest):
         """
@@ -3998,7 +4115,24 @@ class OnlyYouPlugin(Star):
             logger.warning(f"[OnlyYou] shared video context hook failed: {exc}")
 
         # 表情包：只有该角色启用了表情包且图库非空时才注入清单，零 Token 开销。
+        # （inline_tag / post_match 由这里处理；tool_call 由 Agent 工具集处理）
         await self._inject_sticker_prompt(event, req, soul, umo)
+
+        # Agent 工具集：按当前 Soul / 状态 / 关系等级 / 冷却动态裁剪 req.func_tool，
+        # 并只对可用工具注入提示词目录（表情清单只在 tool_call 模式下出现）。
+        toolkit = self._agent_toolkit()
+        if toolkit is not None:
+            try:
+                await toolkit.prepare_request_tools(
+                    event=event,
+                    req=req,
+                    soul=soul,
+                    user=user,
+                    current_slot=current_slot,
+                    umo=umo,
+                )
+            except Exception as exc:  # noqa: BLE001 - tool pruning must never block
+                logger.warning(f"[OnlyYou] prepare agent tools failed: {exc}")
 
     # ==========================================================================
     # 3. Response Recording & Mutation Monologue Consumption (`on_llm_response`)
@@ -4145,6 +4279,13 @@ class OnlyYouPlugin(Star):
             # Safety net: even if matching / DB access failed, the raw marker must
             # never reach the chat bubble or the TTS synthesizer.
             self._force_strip_sticker_markers(event)
+        # Agent 工具 after_text 模式：把工具暂存的表情包接在文字之后（仍先于 TTS）。
+        toolkit = self._agent_toolkit()
+        if toolkit is not None:
+            try:
+                await toolkit.decorate_pending_sticker(event)
+            except Exception as exc:  # noqa: BLE001 - never block the reply
+                logger.warning(f"[OnlyYou] pending sticker decoration failed: {exc}")
         try:
             umo = getattr(event, "unified_msg_origin", "") or "default_umo"
             try:
