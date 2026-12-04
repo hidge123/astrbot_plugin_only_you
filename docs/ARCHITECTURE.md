@@ -548,9 +548,9 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
    命中后保留清理文本并追加本地 `Image`（纯斗图则整条替换为图片）。
    **无论是否命中 / 是否通过门闸，原始标记一律剥离**，TTS 不会念出标签。
    AstrBot 的 `ResultDecorateStage` 对 `STREAMING_RESULT` 直接返回，因此 `inline_tag`
-   模式会在 `on_any_message` 阶段对「图库非空且角色启用」的会话**按轮关闭流式输出**
-   （`event.set_extra("enable_streaming", False)`）；若仍检测到流式（例如 hook 未经过门禁），
-   则完全跳过清单注入，避免模型被要求输出无法剥离的标记。`post_match` 模式不受此限制。
+   模式**不会禁用平台流式输出**：`_inject_sticker_prompt` 在流式回合直接跳过清单注入
+   （不占用 Prompt、不要求模型输出无法剥离的标记），该回合自然不发表情包。
+   若需要「保留流式且仍发表情包」，请在设置中改用 `post_match` 模式。
 
 #### 10.7.3 门闸与 post_match 模式
 

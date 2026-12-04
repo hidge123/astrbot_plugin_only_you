@@ -48,7 +48,7 @@ v3.2.0 的赛博冲浪与私聊节奏升级（Minor，纯加法迁移）：
 - **新增配置**（Pages「设置 → 表情包」）：`sticker_trigger_mode`（默认 `inline_tag`，可切 `post_match`）、`sticker_send_probability`（60%）、`sticker_cooldown_seconds`（60 秒）、`sticker_allow_in_busy`（默认关）、`sticker_recent_avoid_count`（3）、`sticker_inject_max_items`（24）、`sticker_max_file_mb`（5）。
 - **角色开关**：`souls/<id>.json` 的 `settings.stickers_enabled`（省略 = 启用），由表情包页顶部开关写入；升级时不会主动写入该键，老角色默认启用但图库为空，因此不会产生任何额外 Prompt 或发送行为。
 - **格式约束**：仅 PNG / JPG / GIF / WebP（魔数校验），单张默认 ≤ 5 MB；GIF / 动态 WebP 按原始二进制保存，不过 Canvas 压缩。
-- **流式输出**：`inline_tag` 模式依赖 `on_decorating_result`，而 AstrBot 对 `STREAMING_RESULT` 会跳过该阶段；因此只要当前角色图库非空，插件会对该会话**按轮关闭流式**以保证标记剥离与配图。若希望保留流式，请在「设置 → 表情包」把触发模式改为 `post_match`（回复后语义补图）。
+- **流式输出**：`inline_tag` 模式依赖 `on_decorating_result`，而 AstrBot 对 `STREAMING_RESULT` 会跳过该阶段；因此流式回合会自动停用内联表情（不注入清单、不要求模型输出标记），**不会反过来关闭平台流式输出**。若希望保留流式且仍发表情包，请在「设置 → 表情包」把触发模式改为 `post_match`（回复后语义补图）。
 - **回滚**：旧版本会忽略 `stickers` 表、`stickers_config` 分组与 `stickers/*` 目录（纯新增），可直接回退；如需彻底清理，停服后删除 `stickers` 表与 `<数据目录>/stickers/`。
 
 v3.1 的模型角色与交互变化（Minor）：

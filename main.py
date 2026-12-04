@@ -3529,12 +3529,6 @@ class OnlyYouPlugin(Star):
 
         umo = getattr(event, "unified_msg_origin", "") or "default_umo"
         soul = await self.soul_manager.resolve_soul(umo=umo)
-        # Inline stickers rely on on_decorating_result; AstrBot skips that stage for
-        # streamed replies, so disable streaming per-turn when the Soul has a library.
-        try:
-            await self._maybe_disable_streaming_for_stickers(event, soul)
-        except Exception as exc:  # noqa: BLE001 - never block the gate
-            logger.debug(f"[OnlyYou] prepare inline-sticker turn failed: {exc}")
         # v2.9: relationship state (tier/affinity/nickname/attitude) is per Soul.
         user = await self.user_relation.resolve_user(event, soul_id=soul.soul_id)
         self._last_message_tier[umo] = user.tier
@@ -3776,43 +3770,6 @@ class OnlyYouPlugin(Star):
         except Exception:  # noqa: BLE001 - degrade to non-streaming
             return False
 
-    async def _maybe_disable_streaming_for_stickers(
-        self, event: AstrMessageEvent, soul: Any
-    ) -> None:
-        """Force non-streaming for inline-sticker turns.
-
-        AstrBot's ``ResultDecorateStage.process`` returns immediately for
-        ``STREAMING_RESULT``, so ``on_decorating_result`` never runs on a streamed
-        reply: the raw ``[表情:x]`` marker would leak to the user and no image could
-        be attached.  When the current Soul has at least one enabled sticker and
-        ``sticker_trigger_mode = inline_tag``, disable streaming for this turn so the
-        decoration hook can strip the marker and append the local ``Image``.
-        ``post_match`` mode does not need this and keeps streaming untouched.
-        """
-        manager = self._sticker_manager()
-        if manager is None or manager.trigger_mode != "inline_tag":
-            return
-        if soul is None or not manager.is_enabled(soul):
-            return
-        try:
-            rows = await manager.list_stickers(soul.soul_id, enabled_only=True)
-        except Exception as exc:  # noqa: BLE001 - never block the gate
-            logger.debug(f"[OnlyYou] sticker streaming check failed: {exc}")
-            return
-        if not rows:
-            return
-        setter = getattr(event, "set_extra", None)
-        if not callable(setter):
-            return
-        try:
-            setter("enable_streaming", False)
-            logger.info(
-                "[OnlyYou] streaming disabled for inline-sticker turn (%d enabled)",
-                len(rows),
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(f"[OnlyYou] disable streaming for stickers failed: {exc}")
-
     async def _sticker_current_action_type(self, soul: Any) -> Any:
         """Current 24h block action type (``BUSY_TASK`` gates sticker sending)."""
         try:
@@ -3829,9 +3786,22 @@ class OnlyYouPlugin(Star):
     async def _inject_sticker_prompt(
         self, event: AstrMessageEvent, req: ProviderRequest, soul: Any, umo: str
     ) -> None:
-        """Append the per-Soul usable-sticker catalogue to the System Prompt."""
+        """Append the per-Soul usable-sticker catalogue to the System Prompt.
+
+        AstrBot's ``ResultDecorateStage`` returns immediately for streamed replies,
+        so ``on_decorating_result`` cannot strip ``[表情:x]`` or attach an image on
+        a streaming turn.  ``inline_tag`` mode is therefore **disabled per streaming
+        turn** (no catalogue, no marker expected) instead of forcing the platform
+        out of streaming; ``post_match`` mode remains the supported way to send
+        stickers without giving up streaming.
+        """
         manager = self._sticker_manager()
         if manager is None:
+            return
+        if self._turn_streaming_enabled(event, umo):
+            logger.debug(
+                "[OnlyYou] inline sticker catalogue skipped: streaming response"
+            )
             return
         try:
             block = await manager.build_prompt_block(
@@ -3843,16 +3813,6 @@ class OnlyYouPlugin(Star):
             logger.warning(f"[OnlyYou] sticker prompt injection failed: {exc}")
             return
         if not block:
-            # Empty library / disabled switch / post_match mode: nothing to inject,
-            # so do not emit the streaming warning for every streamed turn.
-            return
-        if self._turn_streaming_enabled(event, umo):
-            # Safety net: if the turn still streams (e.g. this hook ran without the
-            # gate), the decoration stage cannot rewrite it; skip the catalogue so
-            # the model is never instructed to emit a marker that would leak.
-            logger.info(
-                "[OnlyYou] sticker catalogue skipped: streaming response bypasses decoration"
-            )
             return
         try:
             system_prompt = getattr(req, "system_prompt", "") or ""

@@ -631,11 +631,15 @@ class TestStickerDecoration(StickerTestBase):
         assert "render_readable_trace" in response_hook
         assert "_maybe_post_match_sticker" in response_hook
         gate_src = inspect.getsource(main_module.OnlyYouPlugin.on_any_message)
-        assert "_maybe_disable_streaming_for_stickers" in gate_src
+        assert "_maybe_disable_streaming_for_stickers" not in gate_src
+        request_hook = inspect.getsource(
+            main_module.OnlyYouPlugin._inject_sticker_prompt
+        )
+        assert "_turn_streaming_enabled" in request_hook
 
 
 # =============================================================================
-# 8b. Streaming compatibility (inline stickers force a non-streaming turn)
+# 8b. Streaming compatibility (inline stickers are disabled on streamed turns)
 # =============================================================================
 class _StreamEvent:
     def __init__(self, extras=None):
@@ -689,43 +693,21 @@ class TestStickerStreamingMode(unittest.IsolatedAsyncioTestCase):
         fake._turn_streaming_enabled = MethodType(
             main_module.OnlyYouPlugin._turn_streaming_enabled, fake
         )
-        fake._maybe_disable_streaming_for_stickers = MethodType(
-            main_module.OnlyYouPlugin._maybe_disable_streaming_for_stickers, fake
-        )
         fake._inject_sticker_prompt = MethodType(
             main_module.OnlyYouPlugin._inject_sticker_prompt, fake
         )
         return main_module, fake
 
-    async def test_inline_library_disables_streaming(self):
-        manager = _StubStickerManager(rows=[{"id": 1}])
-        main_module, fake = self._fake(manager)
-        event = _StreamEvent()
-        await main_module.OnlyYouPlugin._maybe_disable_streaming_for_stickers(
-            fake, event, _stub_soul("soul_a")
-        )
-        assert event.get_extra("enable_streaming") is False
+    def test_inline_tags_never_disable_streaming(self):
+        import OnlyYou.main as main_module
 
-    async def test_post_match_keeps_streaming(self):
-        manager = _StubStickerManager(trigger_mode="post_match", rows=[{"id": 1}])
-        main_module, fake = self._fake(manager)
-        event = _StreamEvent()
-        await main_module.OnlyYouPlugin._maybe_disable_streaming_for_stickers(
-            fake, event, _stub_soul("soul_a")
+        # Regression for the v3.2.1 behavior change: streaming must stay enabled;
+        # inline stickers are simply not injected on a streaming turn.
+        assert not hasattr(
+            main_module.OnlyYouPlugin, "_maybe_disable_streaming_for_stickers"
         )
-        assert event.get_extra("enable_streaming") is None
-
-    async def test_empty_or_disabled_library_keeps_streaming(self):
-        for manager in (
-            _StubStickerManager(rows=[]),
-            _StubStickerManager(enabled=False, rows=[{"id": 1}]),
-        ):
-            main_module, fake = self._fake(manager)
-            event = _StreamEvent()
-            await main_module.OnlyYouPlugin._maybe_disable_streaming_for_stickers(
-                fake, event, _stub_soul("soul_a")
-            )
-            assert event.get_extra("enable_streaming") is None
+        gate_src = inspect.getsource(main_module.OnlyYouPlugin.on_any_message)
+        assert "_maybe_disable_streaming_for_stickers" not in gate_src
 
     async def test_prompt_catalogue_skipped_when_streaming_still_on(self):
         manager = _StubStickerManager(rows=[{"id": 1}], block="[🎨 可用表情包]")
@@ -736,9 +718,8 @@ class TestStickerStreamingMode(unittest.IsolatedAsyncioTestCase):
             fake, event, req, _stub_soul("soul_a"), "umo"
         )
         assert req.system_prompt == "SYS"
-        # The catalogue is built first (so an empty library never logs a warning),
-        # then dropped because the turn is still streamed.
-        assert manager.prompt_calls == 1
+        # Streaming turns return before any catalogue query / injection.
+        assert manager.prompt_calls == 0
 
     async def test_prompt_catalogue_injected_when_turn_is_not_streaming(self):
         manager = _StubStickerManager(rows=[{"id": 1}], block="[🎨 可用表情包]")
