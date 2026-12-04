@@ -3833,14 +3833,6 @@ class OnlyYouPlugin(Star):
         manager = self._sticker_manager()
         if manager is None:
             return
-        if self._turn_streaming_enabled(event, umo):
-            # Safety net: if the turn still streams (e.g. this hook ran without the
-            # gate), the decoration stage cannot rewrite it; skip the catalogue so
-            # the model is never instructed to emit a marker that would leak.
-            logger.info(
-                "[OnlyYou] sticker catalogue skipped: streaming response bypasses decoration"
-            )
-            return
         try:
             block = await manager.build_prompt_block(
                 soul,
@@ -3851,6 +3843,16 @@ class OnlyYouPlugin(Star):
             logger.warning(f"[OnlyYou] sticker prompt injection failed: {exc}")
             return
         if not block:
+            # Empty library / disabled switch / post_match mode: nothing to inject,
+            # so do not emit the streaming warning for every streamed turn.
+            return
+        if self._turn_streaming_enabled(event, umo):
+            # Safety net: if the turn still streams (e.g. this hook ran without the
+            # gate), the decoration stage cannot rewrite it; skip the catalogue so
+            # the model is never instructed to emit a marker that would leak.
+            logger.info(
+                "[OnlyYou] sticker catalogue skipped: streaming response bypasses decoration"
+            )
             return
         try:
             system_prompt = getattr(req, "system_prompt", "") or ""

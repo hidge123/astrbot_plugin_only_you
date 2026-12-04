@@ -736,7 +736,9 @@ class TestStickerStreamingMode(unittest.IsolatedAsyncioTestCase):
             fake, event, req, _stub_soul("soul_a"), "umo"
         )
         assert req.system_prompt == "SYS"
-        assert manager.prompt_calls == 0
+        # The catalogue is built first (so an empty library never logs a warning),
+        # then dropped because the turn is still streamed.
+        assert manager.prompt_calls == 1
 
     async def test_prompt_catalogue_injected_when_turn_is_not_streaming(self):
         manager = _StubStickerManager(rows=[{"id": 1}], block="[🎨 可用表情包]")
