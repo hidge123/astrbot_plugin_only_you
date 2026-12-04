@@ -15,6 +15,7 @@ Five groups:
 Also runs ``compileall`` (to ``/tmp`` pycache) and imports ``OnlyYou.main`` offline.
 """
 
+import ast
 import inspect
 import json
 import os
@@ -2020,6 +2021,46 @@ class TestProjectSanity(unittest.TestCase):
             src = inspect.getsource(getattr(plugin_cls, handler))
             assert "_dispatch_onlyyou" in src, handler
         assert not hasattr(plugin_cls, "cmd_onlyyou")
+
+    def test_onlyyou_subcommands_register_before_permission(self):
+        """`@onlyyou.command(...)` must be the bottom-most decorator.
+
+        AstrBot's ``get_handler_or_create()`` returns the metadata created by
+        whichever decorator ran first and silently drops the
+        ``sub_command=True`` marker supplied later. With
+        ``@filter.permission_type`` applied first, the dashboard command
+        manager cannot resolve the parent group handler, so every
+        ``/onlyyou <sub>`` shows up as a standalone root command and the
+        ``onlyyou`` group lists no ``sub_commands``.
+        """
+        import OnlyYou.main as main_module
+
+        source_path = inspect.getsourcefile(main_module)
+        with open(source_path, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
+        plugin_cls = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "OnlyYouPlugin"
+        )
+        methods = {
+            node.name: node
+            for node in plugin_cls.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        group = methods["onlyyou"]
+        group_decorators = [ast.unparse(d) for d in group.decorator_list]
+        assert any(d.startswith("filter.command_group(") for d in group_decorators)
+
+        for sub in sorted(main_module.OnlyYouPlugin.ONLYYOU_SUBCOMMANDS):
+            handler = methods[f"onlyyou_{sub}"]
+            decorators = [ast.unparse(d) for d in handler.decorator_list]
+            # Decorators are applied bottom-up: the last entry runs first.
+            assert decorators[-1] == f"onlyyou.command('{sub}')", (sub, decorators)
+            assert any("permission_type" in d for d in decorators[:-1]), (
+                sub,
+                decorators,
+            )
 
     def test_onlyyou_help_text_covers_every_subcommand(self):
         import OnlyYou.main as main_module

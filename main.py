@@ -4219,77 +4219,85 @@ class OnlyYouPlugin(Star):
     # 5. Diagnostic & Management Command (`/onlyyou`, alias `/oy`)
     # ==========================================================================
     # Registered as an AstrBot **command group** so that the AstrBot dashboard
-    # plugin panel renders the complete sub-command list (status / state /
-    # reroll / tier / memory / surf / unread / help) instead of a single
-    # opaque `/onlyyou` entry. Each sub-command handler below is a thin
+    # command manager nests every sub-command (status / state / reroll / tier /
+    # memory / surf / unread / help) under `onlyyou` instead of listing them as
+    # standalone root commands. Each sub-command handler below is a thin
     # delegate; all real logic lives in `_dispatch_onlyyou`.
     #
     # NOTE: the group function itself is never executed by AstrBot (the wake
     # stage only uses its CommandGroupFilter for matching and for the
     # "参数不足" command tree); keep it as a no-op.
+    #
+    # NOTE: `@onlyyou.command(...)` MUST be the decorator applied first, i.e.
+    # the one closest to `def` (below `@filter.permission_type`). AstrBot's
+    # `get_handler_or_create()` returns the already-created metadata and drops
+    # the `sub_command=True` marker when any other decorator touches the
+    # handler first — the dashboard then shows `/onlyyou status` etc. as
+    # ordinary root commands and the group has no `sub_commands`.
+    # `test_onlyyou_subcommands_register_before_permission` freezes this order.
     @filter.command_group("onlyyou", alias={"oy"})
     def onlyyou(self):
         """OnlyYou 调试与管理指令组（状态 / 日程 / 关系 / 记忆 / 冲浪 / 未读）"""
         pass
 
-    @onlyyou.command("status")
     @filter.permission_type(filter.PermissionType.ADMIN)
+    @onlyyou.command("status")
     async def onlyyou_status(self, event: AstrMessageEvent):
         """查看角色卡、24h 动态时间轴、固定护甲档位与进度、微调配额、今日繁忙成果"""
         async for result in self._dispatch_onlyyou(event, "status"):
             yield result
 
-    @onlyyou.command("state")
     @filter.permission_type(filter.PermissionType.ADMIN)
+    @onlyyou.command("state")
     async def onlyyou_state(self, event: AstrMessageEvent):
         """强制切换当前时间块状态（RESTING|BUSY|IDLE [标题]；护甲按行动类型自动取固定档位）"""
         async for result in self._dispatch_onlyyou(event, "state"):
             yield result
 
-    @onlyyou.command("reroll")
     @filter.permission_type(filter.PermissionType.ADMIN)
+    @onlyyou.command("reroll")
     async def onlyyou_reroll(self, event: AstrMessageEvent):
         """按专属行动卡池与作息曲线重新抽取今日 24h 动态时间轴"""
         async for result in self._dispatch_onlyyou(event, "reroll"):
             yield result
 
-    @onlyyou.command("tier")
     @filter.permission_type(filter.PermissionType.ADMIN)
+    @onlyyou.command("tier")
     async def onlyyou_tier(self, event: AstrMessageEvent):
         """查看或修改用户关系等级（1=L1普通 / 2=L2重要 / 3=★L3核心管理员级）"""
         async for result in self._dispatch_onlyyou(event, "tier"):
             yield result
 
-    @onlyyou.command("memory")
     @filter.permission_type(filter.PermissionType.ADMIN)
+    @onlyyou.command("memory")
     async def onlyyou_memory(self, event: AstrMessageEvent):
         """管理分级记忆与遗忘 GC（list / add / extract / gc）"""
         async for result in self._dispatch_onlyyou(event, "memory"):
             yield result
 
-    @onlyyou.command("surf")
     @filter.permission_type(filter.PermissionType.ADMIN)
+    @onlyyou.command("surf")
     async def onlyyou_surf(self, event: AstrMessageEvent):
         """在 IDLE 状态下立即触发一次赛博冲浪看片与吐槽分享"""
         async for result in self._dispatch_onlyyou(event, "surf"):
             yield result
 
-    @onlyyou.command("qzone")
     @filter.permission_type(filter.PermissionType.ADMIN)
+    @onlyyou.command("qzone")
     async def onlyyou_qzone(self, event: AstrMessageEvent):
         """QQ 空间动态：status 连接状态 / post 立即发一条说说 / check 立即巡检评论与好友动态"""
         async for result in self._dispatch_onlyyou(event, "qzone"):
             yield result
 
-    @onlyyou.command("unread")
     @filter.permission_type(filter.PermissionType.ADMIN)
+    @onlyyou.command("unread")
     async def onlyyou_unread(self, event: AstrMessageEvent):
         """查看未读消息队列 / 立即补回 / 清空（list / flush / clear）"""
         async for result in self._dispatch_onlyyou(event, "unread"):
             yield result
 
-    @onlyyou.command("help")
     @filter.permission_type(filter.PermissionType.ADMIN)
+    @onlyyou.command("help")
     async def onlyyou_help(self, event: AstrMessageEvent):
         """显示 OnlyYou 完整指令列表"""
         async for result in self._dispatch_onlyyou(event, "help"):
