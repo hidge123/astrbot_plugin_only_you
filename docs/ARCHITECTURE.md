@@ -98,7 +98,7 @@ OnlyYou/
 │   └── adapters/                # bilibili.py / douyin.py / base.py
 ├── storage/db.py                # aiosqlite（stdlib sqlite3 自动回退）持久化（含 qzone_posts / qzone_interactions / stickers）
 ├── prompts/templates.py         # 全部 Prompt 模板
-├── tests/                       # 1113 条离线 unittest（零网络）
+├── tests/                       # 1115 条离线 unittest（零网络）
 └── docs/                        # ARCHITECTURE.md / UPGRADE.md
 ```
 

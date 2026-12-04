@@ -300,6 +300,36 @@ class TestPrepareRequestTools(AgentToolTestBase):
             for name in self.mods.agent_tools.AGENT_TOOL_NAMES
         )
 
+    async def test_memory_switch_hides_memory_tools(self):
+        await self.plugin.config_manager.save(
+            {"memory": {"enable_tiered_memory": False}}
+        )
+        self.plugin.memory_manager.plugin_config = self.plugin.config
+        event = _Event()
+        result, req, _user = await self.prepare(
+            event, _slot(self.mods.state_machine.ActionType.IDLE_ROAM)
+        )
+        assert result["available"]["onlyyou_recall_memory"] is False
+        assert result["available"]["onlyyou_save_memory"] is False
+        remaining = [tool.name for tool in req.func_tool.tools]
+        assert "onlyyou_recall_memory" not in remaining
+        assert "onlyyou_save_memory" not in remaining
+
+    async def test_inline_sticker_mode_hides_sticker_tool(self):
+        await self.create_sticker()
+        await self.plugin.config_manager.save(
+            {"stickers": {"sticker_trigger_mode": "inline_tag"}}
+        )
+        self.plugin.sticker_manager.plugin_config = self.plugin.config
+        event = _Event()
+        result, req, _user = await self.prepare(
+            event, _slot(self.mods.state_machine.ActionType.IDLE_ROAM)
+        )
+        assert result["available"]["onlyyou_send_sticker"] is False
+        assert "onlyyou_send_sticker" not in [
+            tool.name for tool in req.func_tool.tools
+        ]
+
     async def test_qzone_tool_respects_relation_tier(self):
         event = _Event()
         result, req, _user = await self.prepare(
