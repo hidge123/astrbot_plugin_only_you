@@ -469,7 +469,7 @@ def build_sections() -> tuple[ConfigSection, ...]:
         storage_group="stickers_config",
         fields=(
             _f("sticker_trigger_mode", "触发模式", "select", "inline_tag",
-               "主模型内联标签：回复末尾附带 [表情:标签] 后由插件换成图片；后置自动匹配：回复发出后再按语义补一张图。",
+               "主模型内联标签：回复末尾附带 [表情:标签] 后由插件换成图片（流式输出回合会自动停用内联模式、不注入清单）；后置自动匹配：回复发出后再按语义补一张图，兼容流式输出。",
                options=(
                    {"value": "inline_tag", "label": "主模型内联标签（推荐）"},
                    {"value": "post_match", "label": "后置自动匹配（兼容流式）"},
