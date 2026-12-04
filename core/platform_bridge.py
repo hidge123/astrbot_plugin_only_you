@@ -58,6 +58,17 @@ except ImportError:  # pragma: no cover - local offline tests
         def __repr__(self) -> str:
             return f"Video({self.file or self.url!r})"
 
+try:  # text component used as a fallback when a chain has no ``message()`` helper
+    from astrbot.api.message_components import Plain
+except ImportError:  # pragma: no cover - local offline tests
+
+    class Plain:  # type: ignore[no-redef]
+        def __init__(self, text: str = "", **kwargs: Any):
+            self.text = text
+
+        def __repr__(self) -> str:
+            return f"Plain({self.text!r})"
+
 
 class PlatformBridge:
     """
@@ -381,17 +392,29 @@ class PlatformBridge:
 
     @staticmethod
     def _append_to_chain(chain: Any, item: Any) -> None:
-        """Append a component/text to a ``MessageChain`` across AstrBot versions."""
-        try:
-            chain.message(item)
-            return
-        except (TypeError, AttributeError):
-            pass
+        """Append a component/text to an AstrBot ``MessageChain``.
+
+        AstrBot's ``MessageChain.message()`` is a **text** helper: it wraps its
+        argument in ``Plain(...)`` and raises a pydantic validation error for
+        message components (``Image`` / ``Video`` / ``Record``).  Components must
+        therefore be appended to ``chain.chain`` directly; only strings go through
+        ``message()`` (with a ``Plain`` fallback for exotic chain types).
+        """
         chain_attr = getattr(chain, "chain", None)
         if isinstance(chain_attr, list):
+            if isinstance(item, str):
+                try:
+                    chain.message(item)
+                    return
+                except Exception:  # noqa: BLE001 - fall back to a Plain component
+                    chain_attr.append(Plain(item))
+                    return
             chain_attr.append(item)
             return
-        raise TypeError("unsupported MessageChain implementation")
+        try:
+            chain.message(item)
+        except (TypeError, AttributeError) as exc:
+            raise TypeError("unsupported MessageChain implementation") from exc
 
     async def _send_components(
         self, umo: str, components: list[Any], fallback_text: str = ""
@@ -404,8 +427,10 @@ class PlatformBridge:
                 chain = MessageChain()
                 for component in components:
                     self._append_to_chain(chain, component)
-                await self.context.send_message(umo, chain)
-                return True
+                sent = await self.context.send_message(umo, chain)
+                # Context.send_message returns False when no platform instance
+                # matches the UMO; ``None`` (older builds) is treated as success.
+                return True if sent is None else bool(sent)
             except Exception as exc:  # noqa: BLE001 - platform incompatibility
                 logger.debug(f"[OnlyYou] send components chain failed: {exc}")
                 return False
