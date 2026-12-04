@@ -165,7 +165,7 @@ def _f(
 
 
 def build_sections() -> tuple[ConfigSection, ...]:
-    """返回 6 大分组的完整 Schema（顺序即前端展示顺序）。"""
+    """返回 9 大分组的完整 Schema（顺序即前端展示顺序）。"""
     schedule = ConfigSection(
         id="schedule",
         title="运行节奏",
