@@ -547,6 +547,10 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
    同会话最近 `sticker_recent_avoid_count` 张图避开、按 `last_used_at` 加权轮换；
    命中后保留清理文本并追加本地 `Image`（纯斗图则整条替换为图片）。
    **无论是否命中 / 是否通过门闸，原始标记一律剥离**，TTS 不会念出标签。
+   AstrBot 的 `ResultDecorateStage` 对 `STREAMING_RESULT` 直接返回，因此 `inline_tag`
+   模式会在 `on_any_message` 阶段对「图库非空且角色启用」的会话**按轮关闭流式输出**
+   （`event.set_extra("enable_streaming", False)`）；若仍检测到流式（例如 hook 未经过门禁），
+   则完全跳过清单注入，避免模型被要求输出无法剥离的标记。`post_match` 模式不受此限制。
 
 #### 10.7.3 门闸与 post_match 模式
 
@@ -554,7 +558,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
   单条回复最多 1 张、`BUSY_TASK` 默认禁发（`sticker_allow_in_busy` 可开）。
 - `sticker_trigger_mode = post_match` 时不注入清单（零 Prompt 开销），主模型回复完成后按
   Embedding 余弦 / `decision` 模型从清单选一张，经 `PlatformBridge.send_image_message(...,
-  from_file=True)` 补发；流式输出同样可用。
+  from_file=True)` 补发；该模式保留流式输出，是流式平台的首选。
 
 #### 10.7.4 AI 辅助识图
 

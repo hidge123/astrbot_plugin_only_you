@@ -630,6 +630,124 @@ class TestStickerDecoration(StickerTestBase):
         )
         assert "render_readable_trace" in response_hook
         assert "_maybe_post_match_sticker" in response_hook
+        gate_src = inspect.getsource(main_module.OnlyYouPlugin.on_any_message)
+        assert "_maybe_disable_streaming_for_stickers" in gate_src
+
+
+# =============================================================================
+# 8b. Streaming compatibility (inline stickers force a non-streaming turn)
+# =============================================================================
+class _StreamEvent:
+    def __init__(self, extras=None):
+        self.extras = dict(extras or {})
+
+    def set_extra(self, key, value):
+        self.extras[key] = value
+
+    def get_extra(self, key, default=None):
+        return self.extras.get(key, default)
+
+
+class _StubStickerManager:
+    def __init__(self, trigger_mode="inline_tag", enabled=True, rows=None, block=""):
+        self.trigger_mode = trigger_mode
+        self.enabled = enabled
+        self.rows = list(rows or [])
+        self.block = block
+        self.prompt_calls = 0
+
+    def is_enabled(self, soul):
+        return self.enabled
+
+    async def list_stickers(self, soul_id, enabled_only=False):
+        return list(self.rows)
+
+    async def build_prompt_block(self, soul, query_text="", umo=None):
+        self.prompt_calls += 1
+        return self.block
+
+
+class _StubPlatformBridge:
+    def __init__(self, streaming):
+        self.streaming = streaming
+
+    def is_streaming_enabled(self, umo=None):
+        return self.streaming
+
+
+class TestStickerStreamingMode(unittest.IsolatedAsyncioTestCase):
+    def _fake(self, manager, streaming=False):
+        import OnlyYou.main as main_module
+
+        fake = SimpleNamespace(
+            sticker_manager=manager,
+            platform_bridge=_StubPlatformBridge(streaming),
+        )
+        fake._sticker_manager = MethodType(
+            main_module.OnlyYouPlugin._sticker_manager, fake
+        )
+        fake._turn_streaming_enabled = MethodType(
+            main_module.OnlyYouPlugin._turn_streaming_enabled, fake
+        )
+        fake._maybe_disable_streaming_for_stickers = MethodType(
+            main_module.OnlyYouPlugin._maybe_disable_streaming_for_stickers, fake
+        )
+        fake._inject_sticker_prompt = MethodType(
+            main_module.OnlyYouPlugin._inject_sticker_prompt, fake
+        )
+        return main_module, fake
+
+    async def test_inline_library_disables_streaming(self):
+        manager = _StubStickerManager(rows=[{"id": 1}])
+        main_module, fake = self._fake(manager)
+        event = _StreamEvent()
+        await main_module.OnlyYouPlugin._maybe_disable_streaming_for_stickers(
+            fake, event, _stub_soul("soul_a")
+        )
+        assert event.get_extra("enable_streaming") is False
+
+    async def test_post_match_keeps_streaming(self):
+        manager = _StubStickerManager(trigger_mode="post_match", rows=[{"id": 1}])
+        main_module, fake = self._fake(manager)
+        event = _StreamEvent()
+        await main_module.OnlyYouPlugin._maybe_disable_streaming_for_stickers(
+            fake, event, _stub_soul("soul_a")
+        )
+        assert event.get_extra("enable_streaming") is None
+
+    async def test_empty_or_disabled_library_keeps_streaming(self):
+        for manager in (
+            _StubStickerManager(rows=[]),
+            _StubStickerManager(enabled=False, rows=[{"id": 1}]),
+        ):
+            main_module, fake = self._fake(manager)
+            event = _StreamEvent()
+            await main_module.OnlyYouPlugin._maybe_disable_streaming_for_stickers(
+                fake, event, _stub_soul("soul_a")
+            )
+            assert event.get_extra("enable_streaming") is None
+
+    async def test_prompt_catalogue_skipped_when_streaming_still_on(self):
+        manager = _StubStickerManager(rows=[{"id": 1}], block="[🎨 可用表情包]")
+        main_module, fake = self._fake(manager, streaming=True)
+        event = _StreamEvent()
+        req = SimpleNamespace(prompt="hi", system_prompt="SYS")
+        await main_module.OnlyYouPlugin._inject_sticker_prompt(
+            fake, event, req, _stub_soul("soul_a"), "umo"
+        )
+        assert req.system_prompt == "SYS"
+        assert manager.prompt_calls == 0
+
+    async def test_prompt_catalogue_injected_when_turn_is_not_streaming(self):
+        manager = _StubStickerManager(rows=[{"id": 1}], block="[🎨 可用表情包]")
+        main_module, fake = self._fake(manager, streaming=True)
+        event = _StreamEvent({"enable_streaming": False})
+        req = SimpleNamespace(prompt="hi", system_prompt="SYS")
+        await main_module.OnlyYouPlugin._inject_sticker_prompt(
+            fake, event, req, _stub_soul("soul_a"), "umo"
+        )
+        assert req.system_prompt == "SYS\n\n[🎨 可用表情包]"
+        assert manager.prompt_calls == 1
 
 
 # =============================================================================
