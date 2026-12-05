@@ -5700,23 +5700,33 @@ html.dark .confirm-root .overlay-backdrop {
 .settings-field-meta {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  min-width: 0;
+  min-height: 17px;
   gap: 7px;
   margin-top: 4px;
 }
 
 .settings-key {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 10.5px;
   color: var(--text-3);
 }
 
 .settings-default {
+  flex: 0 0 auto;
+  white-space: nowrap;
   font-size: 10.5px;
   color: var(--text-3);
 }
 
 .settings-modified {
   display: none;
+  flex: 0 0 auto;
   padding: 0 6px;
   height: 17px;
   line-height: 17px;
@@ -5905,8 +5915,16 @@ html.dark .confirm-root .overlay-backdrop {
 
 .settings-save-note {
   margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 11px;
   color: var(--text-3);
+}
+
+.settings-savebar-btn {
+  flex: 0 0 auto;
 }
 
 /* ---------- 角色卡页：#1 / #2 / #12 ---------- */

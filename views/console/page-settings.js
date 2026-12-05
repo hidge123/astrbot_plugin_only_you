@@ -146,7 +146,9 @@
   function fieldMetaHtml(sectionId, field) {
     return (
       '<div class="settings-field-meta">' +
-      '<span class="settings-key mono">' +
+      '<span class="settings-key mono" title="' +
+      esc(field.key) +
+      '">' +
       esc(field.key) +
       "</span>" +
       (defaultHint(field)
@@ -588,7 +590,11 @@
     html +=
       '<div class="settings-savebar" data-role="settings-savebar">' +
       '<span class="settings-save-status is-saved" data-role="settings-save-status">所有修改已保存</span>' +
-      '<span class="settings-save-note">恢复默认只影响当前运行配置，不会删除角色 / 记忆 / 关系数据。</span></div>';
+      '<span class="settings-save-note">恢复默认只影响当前运行配置，不会删除角色 / 记忆 / 关系数据。</span>' +
+      '<button class="btn btn-primary btn-sm settings-savebar-btn" type="button" data-action="save-settings">' +
+      icon("save", 13) +
+      "保存修改</button>" +
+      "</div>";
     return html;
   }
 
@@ -757,11 +763,11 @@
       return;
     }
     S.saving = true;
-    var btn = container.querySelector('[data-action="save-settings"]');
-    if (btn) {
+    var btns = container.querySelectorAll('[data-action="save-settings"]');
+    btns.forEach(function (btn) {
       btn.disabled = true;
       btn.classList.add("is-loading");
-    }
+    });
     try {
       var data = await app.apiPost("settings/save", { config: payload });
       if (data && Array.isArray(data.sections)) {
@@ -782,10 +788,10 @@
       app.toast("保存设置失败：" + (err.message || err), true);
     } finally {
       S.saving = false;
-      if (btn) {
+      container.querySelectorAll('[data-action="save-settings"]').forEach(function (btn) {
         btn.disabled = false;
         btn.classList.remove("is-loading");
-      }
+      });
     }
   }
 
@@ -822,9 +828,13 @@
    * 渲染 / 生命周期
    * ------------------------------------------------------------------ */
   function paint(container, app) {
+    var scroller = container.closest ? container.closest(".main") : null;
+    var scrollTop = scroller ? scroller.scrollTop : 0;
     container.innerHTML = buildHtml();
     bindContainerEvents(container, app);
     refreshDirtyState();
+    /* 局部重绘后恢复滚动位置，避免保存 / 展开高级参数时页面跳到顶部或底部。 */
+    if (scroller) scroller.scrollTop = scrollTop;
   }
 
   async function render(container, app) {
