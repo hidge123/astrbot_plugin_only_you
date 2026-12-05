@@ -130,6 +130,7 @@ html[data-theme="dark"] {
 html,
 body {
   height: 100%;
+  overflow: hidden;
 }
 
 body {
@@ -225,7 +226,13 @@ pre {
 .app-shell {
   display: flex;
   flex-direction: column;
-  height: 100vh;
+  /*
+   * 插件页运行在 AstrBot Dashboard 的 sandbox iframe 内。
+   * 固定到 iframe 视口，避免焦点 / 宿主滚动把整个外壳（含顶栏）滚出可视区。
+   */
+  position: fixed;
+  inset: 0;
+  height: auto;
   overflow: hidden;
 }
 
