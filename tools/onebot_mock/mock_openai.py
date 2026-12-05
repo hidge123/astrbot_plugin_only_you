@@ -56,64 +56,70 @@ def _build_deterministic_reply(messages: List[Dict[str, Any]]) -> Tuple[str, str
     full_text = system_text + "\n" + "\n".join(user_texts)
     latest_user = user_texts[-1] if user_texts else ""
 
-    # 1. AtmosphereReader decision prompt
-    if (
-        '"decision"' in full_text
-        or "REPLY" in full_text and "IGNORE" in full_text and "JSON" in full_text.upper()
-    ):
-        if "[MOCK_IGNORE]" in full_text:
+    # 0. Normal dialogue injected by OnlyYou ContextBudgetManager always carries
+    # USER_RELATION_CONTEXT_PROMPT ("[用户关系等级与重要度法则]:") and must never
+    # be misclassified as an internal utility prompt (busy_settle / proactive).
+    is_main_chat = "[用户关系等级与重要度法则]:" in full_text
+
+    if not is_main_chat:
+        # 1. AtmosphereReader decision prompt
+        if (
+            '"decision"' in full_text
+            or ("REPLY" in full_text and "IGNORE" in full_text and "JSON" in full_text.upper())
+        ):
+            if "[MOCK_IGNORE]" in full_text:
+                return (
+                    "atmosphere_ignore",
+                    json.dumps(
+                        {
+                            "decision": "IGNORE",
+                            "reason": "mock_ignore_marker",
+                            "confidence": 0.95,
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
             return (
-                "atmosphere_ignore",
+                "atmosphere_reply",
                 json.dumps(
                     {
-                        "decision": "IGNORE",
-                        "reason": "mock_ignore_marker",
+                        "decision": "REPLY",
+                        "reason": "mock_reply_engaged",
                         "confidence": 0.95,
                     },
                     ensure_ascii=False,
                 ),
             )
-        return (
-            "atmosphere_reply",
-            json.dumps(
-                {
-                    "decision": "REPLY",
-                    "reason": "mock_reply_engaged",
-                    "confidence": 0.95,
-                },
-                ensure_ascii=False,
-            ),
-        )
 
-    # 2. ScheduleMutator impact evaluation prompt
-    if '"impact"' in full_text or ("护甲" in full_text and "impact" in full_text.lower()):
-        high = "[MOCK_WAKE]" in full_text or "救命" in full_text or "出大事" in full_text
-        return (
-            "schedule_mutator",
-            json.dumps(
-                {
-                    "impact": 92 if high else 20,
-                    "should_mutate": high,
-                    "reason": "mock_urgent" if high else "mock_normal",
-                },
-                ensure_ascii=False,
-            ),
-        )
+        # 2. ScheduleMutator impact evaluation prompt
+        if '"impact"' in full_text or ("护甲" in full_text and "impact" in full_text.lower()):
+            high = "[MOCK_WAKE]" in full_text or "救命" in full_text or "出大事" in full_text
+            return (
+                "schedule_mutator",
+                json.dumps(
+                    {
+                        "impact": 92 if high else 20,
+                        "should_mutate": high,
+                        "reason": "mock_urgent" if high else "mock_normal",
+                    },
+                    ensure_ascii=False,
+                ),
+            )
 
-    # 3. Memory extraction prompt
-    if '"memories"' in full_text or ("记忆提炼" in full_text and "JSON" in full_text.upper()):
-        return (
-            "memory_extract",
-            json.dumps({"memories": []}, ensure_ascii=False),
-        )
+        # 3. Memory extraction prompt
+        if '"memories"' in full_text or ("记忆提炼" in full_text and "JSON" in full_text.upper()):
+            return (
+                "memory_extract",
+                json.dumps({"memories": []}, ensure_ascii=False),
+            )
 
-    # 4. Busy task completion result prompt
-    if "繁忙" in full_text and ("完成结果" in full_text or "一句话" in full_text):
-        return ("busy_settle", "刚刚把测试手稿顺手整理完啦，效率拉满。")
+        # 4. Busy task completion result prompt
+        if "刚刚结束了一段繁忙事项" in full_text:
+            return ("busy_settle", "刚刚把测试手稿顺手整理完啦，效率拉满。")
 
-    # 5. Proactive unread catch-up / IDLE_ROAM group lurk
-    if "未读" in full_text or "冒泡" in full_text or "补回" in full_text:
-        return ("proactive", "刚刚在忙没来得及看手机，现在回来啦～[MOCK_PROACTIVE]")
+        # 5. Proactive unread catch-up / IDLE_ROAM group lurk
+        if "角色【" in full_text and ("未读" in full_text or "冒泡" in full_text or "补回" in full_text):
+            return ("proactive", "刚刚在忙没来得及看手机，现在回来啦～[MOCK_PROACTIVE]")
 
     # 6. Normal conversation reply (keep concise & avoid splitting into too many segments)
     markers = ["[MOCK_OK]"]
