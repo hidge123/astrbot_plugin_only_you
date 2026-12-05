@@ -35,4 +35,4 @@ python3 -m tools.onebot_mock.e2e_suite \
 
 ## 方式二：GitHub Actions / 本地 Docker 容器化零 Token CI
 
-参见 `.github/workflows/e2e-onebot.yml`：启动 `mock_openai.py` + `soulter/astrbot:latest` 容器，以 `--mode ci` 跑全套确定性群聊/私聊端到端测试。
+参见 `.github/workflows/e2e-onebot.yml`：启动 `mock_openai.py` + 固定标签的 AstrBot 容器（默认 `soulter/astrbot:v4.29.4`，可在 `workflow_dispatch` 手动指定 `astrbot_image` 覆盖），以 `--mode ci` 跑全套确定性群聊/私聊端到端测试。
