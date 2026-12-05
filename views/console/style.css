@@ -495,6 +495,11 @@ pre {
   flex: 1;
   min-width: 0;
   overflow-y: auto;
+  /*
+   * 设置页切换开关时脏标记 / 字段高度可能有 1px 级变化，
+   * 关闭滚动锚定避免浏览器自动调整 scrollTop 造成页面“往上跳”。
+   */
+  overflow-anchor: none;
   background: var(--bg);
   padding: 20px 24px 44px;
 }
@@ -5533,7 +5538,7 @@ html.dark .confirm-root .overlay-backdrop {
 
 .settings-tabs {
   position: sticky;
-  top: 8px;
+  top: 50px;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -5592,6 +5597,26 @@ html.dark .confirm-root .overlay-backdrop {
 
 .settings-main {
   min-width: 0;
+}
+
+.settings-page-head {
+  position: sticky;
+  top: 0;
+  z-index: 25;
+  padding: 6px 0;
+  margin: -6px 0;
+  background: var(--bg);
+}
+
+.settings-dirty-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 88px;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--warning);
 }
 
 .settings-toolbar {

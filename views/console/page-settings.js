@@ -130,7 +130,7 @@
     var badge = S.container ? S.container.querySelector("[data-role='settings-dirty-count']") : null;
     if (badge) {
       badge.textContent = S.dirty ? "已修改 " + count + " 项" : "";
-      badge.style.display = S.dirty ? "" : "none";
+      badge.style.visibility = S.dirty ? "visible" : "hidden";
     }
   }
 
@@ -562,12 +562,12 @@
     var sections = (S.data && S.data.sections) || [];
     var html = "";
     html +=
-      '<div class="page-head"><h1 class="page-title">' +
+      '<div class="page-head settings-page-head"><h1 class="page-title">' +
       icon("settings", 18) +
       "设置" +
       "</h1>" +
       '<div class="page-actions">' +
-      '<span class="badge badge-warn" data-role="settings-dirty-count" style="display:none"></span>' +
+      '<span class="badge badge-warn settings-dirty-count" data-role="settings-dirty-count" style="visibility:hidden"></span>' +
       '<button class="btn btn-outline btn-sm" type="button" data-action="reset-all">' +
       icon("refresh", 13) +
       "恢复全部默认</button>" +
