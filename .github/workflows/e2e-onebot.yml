@@ -7,6 +7,11 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      astrbot_image:
+        description: "AstrBot Docker image tag to test against (e.g. soulter/astrbot:latest)"
+        required: false
+        default: "soulter/astrbot:v4.29.4"
+        type: string
       use_real_llm:
         description: "Use real LLM via repository secrets (E2E_LLM_API_BASE / E2E_LLM_API_KEY / E2E_LLM_MODEL)"
         required: false
@@ -23,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      ASTRBOT_IMAGE: soulter/astrbot:latest
+      ASTRBOT_IMAGE: ${{ inputs.astrbot_image || 'soulter/astrbot:v4.29.4' }}
       ONEBOT_PLATFORM_ID: mock_onebot
       ONEBOT_WS_PORT: "6198"
       ONEBOT_WS_TOKEN: ci-mock-onebot-token
