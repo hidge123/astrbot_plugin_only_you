@@ -1,0 +1,153 @@
+name: OneBot v11 E2E Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      use_real_llm:
+        description: "Use real LLM via repository secrets (E2E_LLM_API_BASE / E2E_LLM_API_KEY / E2E_LLM_MODEL)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: e2e-onebot-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  onebot-e2e:
+    name: Containerized AstrBot + OneBot v11 E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ASTRBOT_IMAGE: soulter/astrbot:latest
+      ONEBOT_PLATFORM_ID: mock_onebot
+      ONEBOT_WS_PORT: "6198"
+      ONEBOT_WS_TOKEN: ci-mock-onebot-token
+      ONEBOT_ADMIN_UID: "990003"
+      DASHBOARD_PORT: "6185"
+      DASHBOARD_USER: astrbot
+      DASHBOARD_PASS: CiTestPass123
+      MOCK_LLM_PORT: "18080"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Start deterministic Mock OpenAI server
+        if: ${{ !inputs.use_real_llm }}
+        run: |
+          nohup python3 -m tools.onebot_mock.mock_openai --host 127.0.0.1 --port "$MOCK_LLM_PORT" > /tmp/mock_openai.log 2>&1 &
+          echo $! > /tmp/mock_openai.pid
+          for i in $(seq 1 20); do
+            if curl -sf "http://127.0.0.1:${MOCK_LLM_PORT}/health" > /dev/null; then
+              echo "Mock OpenAI ready"
+              exit 0
+            fi
+            sleep 0.5
+          done
+          cat /tmp/mock_openai.log
+          exit 1
+
+      - name: Prepare AstrBot data directory and mount plugin
+        env:
+          REAL_API_BASE: ${{ secrets.E2E_LLM_API_BASE }}
+          REAL_API_KEY: ${{ secrets.E2E_LLM_API_KEY }}
+          REAL_MODEL: ${{ secrets.E2E_LLM_MODEL }}
+        run: |
+          DATA_DIR="${RUNNER_TEMP}/astrbot_data"
+          PLUGIN_DIR="${DATA_DIR}/plugins/astrbot_plugin_only_you"
+          mkdir -p "$PLUGIN_DIR"
+
+          if [ "${{ inputs.use_real_llm }}" = "true" ]; then
+            LLM_BASE="${REAL_API_BASE}"
+            LLM_KEY="${REAL_API_KEY}"
+            LLM_MODEL="${REAL_MODEL}"
+          else
+            LLM_BASE="http://127.0.0.1:${MOCK_LLM_PORT}/v1"
+            LLM_KEY="mock-ci-key"
+            LLM_MODEL="mock-chat"
+          fi
+
+          python3 -m tools.onebot_mock.ci_bootstrap init-data \
+            --data-dir "$DATA_DIR" \
+            --platform-id "$ONEBOT_PLATFORM_ID" \
+            --ws-port "$ONEBOT_WS_PORT" \
+            --ws-token "$ONEBOT_WS_TOKEN" \
+            --dashboard-port "$DASHBOARD_PORT" \
+            --dashboard-user "$DASHBOARD_USER" \
+            --dashboard-pass "$DASHBOARD_PASS" \
+            --admin-uid "$ONEBOT_ADMIN_UID" \
+            --llm-api-base "$LLM_BASE" \
+            --llm-api-key "$LLM_KEY" \
+            --llm-model "$LLM_MODEL"
+
+          tar --exclude='.git' --exclude='.github' --exclude='tests' --exclude='tools' \
+              --exclude='docs' --exclude='__pycache__' --exclude='.team' \
+              -cf - . | tar -xf - -C "$PLUGIN_DIR"
+
+      - name: Start AstrBot container
+        run: |
+          DATA_DIR="${RUNNER_TEMP}/astrbot_data"
+          docker run -d \
+            --name astrbot-ci \
+            --network host \
+            -v "${DATA_DIR}:/AstrBot/data" \
+            "$ASTRBOT_IMAGE"
+
+      - name: Wait for AstrBot and OnlyYou plugin readiness
+        run: |
+          python3 -m tools.onebot_mock.ci_bootstrap wait-ready \
+            --dashboard-url "http://127.0.0.1:${DASHBOARD_PORT}" \
+            --dashboard-user "$DASHBOARD_USER" \
+            --dashboard-pass "$DASHBOARD_PASS" \
+            --ws-host 127.0.0.1 \
+            --ws-port "$ONEBOT_WS_PORT" \
+            --timeout 150
+
+      - name: Run OneBot v11 E2E test suite
+        run: |
+          if [ "${{ inputs.use_real_llm }}" = "true" ]; then
+            MODE="live"
+            MOCK_URL=""
+          else
+            MODE="ci"
+            MOCK_URL="http://127.0.0.1:${MOCK_LLM_PORT}"
+          fi
+
+          python3 -m tools.onebot_mock.e2e_suite \
+            --mode "$MODE" \
+            --ws-url "ws://127.0.0.1:${ONEBOT_WS_PORT}/ws" \
+            --ws-token "$ONEBOT_WS_TOKEN" \
+            --platform-id "$ONEBOT_PLATFORM_ID" \
+            --soul-id default_soul \
+            --admin-uid "$ONEBOT_ADMIN_UID" \
+            --dashboard-url "http://127.0.0.1:${DASHBOARD_PORT}" \
+            --dashboard-user "$DASHBOARD_USER" \
+            --dashboard-pass "$DASHBOARD_PASS" \
+            --mock-llm-url "$MOCK_URL"
+
+      - name: Print diagnostics on failure
+        if: failure()
+        run: |
+          echo "=== AstrBot container logs (tail 200) ==="
+          docker logs --tail 200 astrbot-ci || true
+          if [ -f /tmp/mock_openai.log ]; then
+            echo "=== Mock OpenAI log ==="
+            cat /tmp/mock_openai.log || true
+          fi
+
+      - name: Cleanup containers and background server
+        if: always()
+        run: |
+          docker rm -f astrbot-ci || true
+          if [ -f /tmp/mock_openai.pid ]; then
+            kill "$(cat /tmp/mock_openai.pid)" 2>/dev/null || true
+          fi
