@@ -14,7 +14,7 @@ AstrBot 原生插件配置（``_conf_schema.json``）已退场，Pages「设置�
    子模块无需重建即可读到新值；同时触发子模块 ``reload_config()`` 与插件心跳唤醒。
 4. **常规 / 高级双层**：每个字段带 ``advanced`` 标记，Pages 设置页默认折叠高级参数。
 
-八大数据分组（前端 section id → 存储分组）：
+九大数据分组（前端 section id → 存储分组）：
 
 ==========================  =====================================
 section                      storage group
@@ -27,6 +27,7 @@ section                      storage group
 ``surfing``                  ``surfing_config``
 ``qzone``                    ``qzone_config``
 ``stickers``                 ``stickers_config``
+``agent_tools``              ``agent_tools_config``
 ==========================  =====================================
 """
 
@@ -164,7 +165,7 @@ def _f(
 
 
 def build_sections() -> tuple[ConfigSection, ...]:
-    """返回 6 大分组的完整 Schema（顺序即前端展示顺序）。"""
+    """返回 9 大分组的完整 Schema（顺序即前端展示顺序）。"""
     schedule = ConfigSection(
         id="schedule",
         title="运行节奏",
@@ -468,11 +469,12 @@ def build_sections() -> tuple[ConfigSection, ...]:
         description="角色表情包的触发方式、发送概率、冷却与提示词注入预算（图库按角色在表情包页管理）。",
         storage_group="stickers_config",
         fields=(
-            _f("sticker_trigger_mode", "触发模式", "select", "inline_tag",
-               "主模型内联标签：回复末尾附带 [表情:标签] 后由插件换成图片（流式输出回合会自动停用内联模式、不注入清单）；后置自动匹配：回复发出后再按语义补一张图，兼容流式输出。",
+            _f("sticker_trigger_mode", "触发模式", "select", "tool_call",
+               "Agent 工具调用：模型按需调用 onlyyou_send_sticker 发图，兼容流式输出且不会泄露标签；后置自动匹配：回复发出后再按语义补一张图；主模型内联标签：回复末尾附带 [表情:标签]（流式回合会自动停用）。",
                options=(
-                   {"value": "inline_tag", "label": "主模型内联标签（推荐）"},
-                   {"value": "post_match", "label": "后置自动匹配（兼容流式）"},
+                   {"value": "tool_call", "label": "Agent 工具调用（推荐，兼容流式）"},
+                   {"value": "post_match", "label": "后置自动匹配（适合无工具调用的小模型）"},
+                   {"value": "inline_tag", "label": "主模型内联标签（旧版兼容）"},
                )),
             _f("sticker_send_probability", "发送概率", "int", 60,
                "命中表情标签后按该概率真的配图；其余情况只静默剥离标签。", 0, 100, "%"),
@@ -489,7 +491,38 @@ def build_sections() -> tuple[ConfigSection, ...]:
         ),
     )
 
-    return (schedule, proactive, atmosphere, memory, relationship, surfing, qzone, stickers)
+    agent_tools = ConfigSection(
+        id="agent_tools",
+        title="Agent 工具",
+        icon="wrench",
+        description="让模型自主调用 OnlyYou 工具（发表情包 / 检索记忆 / 记下信息 / 查日程 / 发空间说说），并按角色与状态动态显隐。",
+        storage_group="agent_tools_config",
+        fields=(
+            _f("agent_tools_enabled", "启用 Agent 工具集", "bool", True,
+               "总开关，关闭后所有 OnlyYou 工具都不会暴露给模型。"),
+            _f("tool_send_sticker_enabled", "发送表情包", "bool", True,
+               "允许模型调用「发送表情包」工具（仅在表情包触发模式为 Agent 工具调用时生效）。"),
+            _f("tool_recall_memory_enabled", "深度检索记忆", "bool", True,
+               "允许模型主动检索与当前话题相关的长期记忆（单轮最多 2 次）。"),
+            _f("tool_save_memory_enabled", "当场记下记忆", "bool", True,
+               "允许模型把重要偏好 / 约定 / 状态写入近期记忆（单轮最多 2 条，不会直写核心记忆）。"),
+            _f("tool_get_schedule_enabled", "查询今日日程", "bool", True,
+               "允许模型查询自己今天的 24h 日程与繁忙成果，准确回答「待会儿干嘛」。"),
+            _f("tool_publish_qzone_enabled", "发布空间说说", "bool", False,
+               "允许模型在聊嗨时主动发一条 QQ 空间说说（公开可见，建议按需开启）。"),
+            _f("sticker_tool_send_timing", "表情包发出顺序", "select", "after_text",
+               "非流式回合：after_text = 先发文字再把表情包接在文字之后；immediate = 工具调用时先发图。流式回合始终立即发图。",
+               options=(
+                   {"value": "after_text", "label": "先文字后配图（自然节奏）"},
+                   {"value": "immediate", "label": "立即先发图"},
+               ), advanced=True),
+            _f("tool_publish_qzone_min_tier", "发说说最低关系等级", "int", 2,
+               "允许在对话中触发发空间说说的最低用户关系等级：1=L1普通 / 2=◆L2重要熟人 / 3=★L3核心用户。",
+               1, 3, "级", True),
+        ),
+    )
+
+    return (schedule, proactive, atmosphere, memory, relationship, surfing, qzone, stickers, agent_tools)
 
 
 SECTIONS: tuple[ConfigSection, ...] = build_sections()

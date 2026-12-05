@@ -1,13 +1,13 @@
 /**
  * OnlyYou Plugin Pages — 设置页 (`views/console/page-settings.js`)
  *
- * 数据源：GET `settings/get`（core/config_manager.py 的 6 大分组 Schema + 当前值）
+ * 数据源：GET `settings/get`（core/config_manager.py 的 9 大分组 Schema + 当前值）
  * 保存：POST `settings/save`（后端 Schema 校验 / 范围钳制 → SQLite runtime_config
  *       → 原地热更新共享配置 → 心跳唤醒，**无需重启插件**）
  * 重置：POST `settings/reset`（按分组或全部恢复默认值）
  *
  * 交互：
- *  - 左侧分组 Tab（日程 / 主动搭话 / 读空气 / 记忆 / 关系 / 冲浪），支持 `#/settings?section=memory`
+ *  - 左侧分组 Tab（日程 / 主动搭话 / 读空气 / 记忆 / 关系 / 冲浪 / 空间 / 表情包 / Agent 工具），支持 `#/settings?section=memory`
  *    深链（业务页页头的「设置」快捷入口通过 app.openSettings(section) 跳转）。
  *  - 每组内「常规配置」默认展开、「高级参数」默认折叠；可一键展开 / 折叠。
  *  - 顶部搜索框实时过滤字段（标题 / 键名 / 说明）。
@@ -130,7 +130,7 @@
     var badge = S.container ? S.container.querySelector("[data-role='settings-dirty-count']") : null;
     if (badge) {
       badge.textContent = S.dirty ? "已修改 " + count + " 项" : "";
-      badge.style.display = S.dirty ? "" : "none";
+      badge.style.visibility = S.dirty ? "visible" : "hidden";
     }
   }
 
@@ -146,7 +146,9 @@
   function fieldMetaHtml(sectionId, field) {
     return (
       '<div class="settings-field-meta">' +
-      '<span class="settings-key mono">' +
+      '<span class="settings-key mono" title="' +
+      esc(field.key) +
+      '">' +
       esc(field.key) +
       "</span>" +
       (defaultHint(field)
@@ -560,12 +562,12 @@
     var sections = (S.data && S.data.sections) || [];
     var html = "";
     html +=
-      '<div class="page-head"><h1 class="page-title">' +
+      '<div class="page-head settings-page-head"><h1 class="page-title">' +
       icon("settings", 18) +
       "设置" +
       "</h1>" +
       '<div class="page-actions">' +
-      '<span class="badge badge-warn" data-role="settings-dirty-count" style="display:none"></span>' +
+      '<span class="badge badge-warn settings-dirty-count" data-role="settings-dirty-count" style="visibility:hidden"></span>' +
       '<button class="btn btn-outline btn-sm" type="button" data-action="reset-all">' +
       icon("refresh", 13) +
       "恢复全部默认</button>" +
@@ -588,7 +590,11 @@
     html +=
       '<div class="settings-savebar" data-role="settings-savebar">' +
       '<span class="settings-save-status is-saved" data-role="settings-save-status">所有修改已保存</span>' +
-      '<span class="settings-save-note">恢复默认只影响当前运行配置，不会删除角色 / 记忆 / 关系数据。</span></div>';
+      '<span class="settings-save-note">恢复默认只影响当前运行配置，不会删除角色 / 记忆 / 关系数据。</span>' +
+      '<button class="btn btn-primary btn-sm settings-savebar-btn" type="button" data-action="save-settings">' +
+      icon("save", 13) +
+      "保存修改</button>" +
+      "</div>";
     return html;
   }
 
@@ -757,11 +763,11 @@
       return;
     }
     S.saving = true;
-    var btn = container.querySelector('[data-action="save-settings"]');
-    if (btn) {
+    var btns = container.querySelectorAll('[data-action="save-settings"]');
+    btns.forEach(function (btn) {
       btn.disabled = true;
       btn.classList.add("is-loading");
-    }
+    });
     try {
       var data = await app.apiPost("settings/save", { config: payload });
       if (data && Array.isArray(data.sections)) {
@@ -782,10 +788,10 @@
       app.toast("保存设置失败：" + (err.message || err), true);
     } finally {
       S.saving = false;
-      if (btn) {
+      container.querySelectorAll('[data-action="save-settings"]').forEach(function (btn) {
         btn.disabled = false;
         btn.classList.remove("is-loading");
-      }
+      });
     }
   }
 
@@ -822,9 +828,13 @@
    * 渲染 / 生命周期
    * ------------------------------------------------------------------ */
   function paint(container, app) {
+    var scroller = container.closest ? container.closest(".main") : null;
+    var scrollTop = scroller ? scroller.scrollTop : 0;
     container.innerHTML = buildHtml();
     bindContainerEvents(container, app);
     refreshDirtyState();
+    /* 局部重绘后恢复滚动位置，避免保存 / 展开高级参数时页面跳到顶部或底部。 */
+    if (scroller) scroller.scrollTop = scrollTop;
   }
 
   async function render(container, app) {

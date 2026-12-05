@@ -118,7 +118,7 @@
 
 ### ⑯ 设置页（v3.0，配置统一入口）
 
-- **设置页**（`page-settings.js`）：8 大分组 Tab（运行节奏 / 主动搭话 / 读空气 / 记忆与 RAG / 关系成长 / 冲浪抓取 / 空间动态 / 表情包），每组「常规配置」默认展开、「高级参数」默认折叠；支持搜索过滤、修改对比、恢复本组 / 全部默认。
+- **设置页**（`page-settings.js`）：9 大分组 Tab（运行节奏 / 主动搭话 / 读空气 / 记忆与 RAG / 关系成长 / 冲浪抓取 / 空间动态 / 表情包 / Agent 工具），每组「常规配置」默认展开、「高级参数」默认折叠；支持搜索过滤、修改对比、恢复本组 / 全部默认。
 - **热更新**：保存后写入 SQLite `plugin_settings["runtime_config"]` 并原地刷新共享配置字典，触发心跳唤醒与模块 `reload_config`，**不需要重载插件**；心跳 / GC 周期修改会立即按新节拍运行。
 - **旧配置迁移**：首次启动自动把旧 AstrBotConfig 中改过的非默认值迁入新配置中心；`_conf_schema.json` 已删除，原生插件配置面板不再出现 OnlyYou 配置。
 
@@ -177,7 +177,7 @@
 - **格式与动图保真**：仅接受 PNG / JPG / GIF / WebP（魔数校验），单张默认 ≤ 5 MB；前端用 `FileReader.readAsDataURL` 直接上传原始二进制，GIF / 动态 WebP 不做 Canvas 重绘，动图帧完整保留。
 - **管理员在 Pages「表情包」页**：批量拖拽上传队列（实时动图预览）、常用情绪快捷芯片、单张 / 批量 AI 识图标记（受控并发 2、实时进度、单张失败不中断）、情绪标签筛选 / 状态筛选 / 关键词搜索、卡片启停与编辑、删除确认，以及「测试发送」验证平台连通性。
 - **AI 标注**：调用该角色的 `vision` 模型返回 `{emotion, meaning, tags}`；GIF / 动态 WebP 先抽首帧转 PNG 再送视觉模型。已入库图库支持「仅补全空白字段 / 覆盖重写」两种批量模式；上传队列里的图片可在保存前逐张或一键 AI 标记。
-- **何时发 / 发哪张**：`inline_tag` 模式在 `on_llm_request` 按情绪标签聚合注入清单（最多 24 行，超大图库配合 Embedding 动态召回），主模型仅在情绪到位时于回复末尾附带 1 个 `[表情:标签]`；`on_decorating_result`（先于分段回复与 TTS）剥离标记，按「精确 emotion / tags → 子串 → Embedding 余弦」多级匹配，同会话最近 3 张避开并按 `last_used_at` 加权轮换；**未命中或门闸拦截时也只静默剥离标签，绝不泄露裸标记、绝不让 TTS 念出来**。AstrBot 流式输出会跳过装饰阶段，因此流式回合会自动停用内联表情（不注入清单、不影响流式）；想「保留流式且仍发表情包」请改用 `post_match` 模式。
+- **何时发 / 发哪张**：默认的 `tool_call` 模式由 Agent 工具 `onlyyou_send_sticker` 驱动——模型按需调用工具，流式回合立即发图，非流式回合默认在文字之后追加图片；不会输出、也不会泄露 `[表情:标签]` 标记。旧版 `inline_tag` 仍兼容：`on_llm_request` 注入清单，主模型在回复末尾写标记，`on_decorating_result`（先于 TTS）剥离并多级匹配、LRU 轮换；未命中或门闸拦截时只静默剥离标签。也可选 `post_match`：回复完成后按语义补一张图。
 - **节奏控制**：单会话冷却（默认 60 秒）、发送概率（默认 60%）、单条回复最多 1 张、繁忙 `BUSY_TASK` 默认禁发（可配置）；`post_match` 模式不占主模型 Prompt，回复完成后由 Embedding / 决策模型从清单选题补发，兼容流式输出。
 - **记忆闭环**：写入滑窗时把 `[表情:无语]` 转成 `（附带表情包：无语）`，角色下一轮仍记得自己刚发过什么表情。
 
@@ -265,7 +265,7 @@ OnlyYou/
 ├── requirements.txt             # Python 依赖
 ├── main.py                      # 插件入口：三态门禁 / selected_provider / LLM 钩子 / on_decorating_result TTS / 后台任务 / 指令
 ├── core/                        # 核心逻辑
-│   ├── config_manager.py        # 运行配置中心（8 大分组 / 常规+高级 / 热更新 / 旧配置迁移）
+│   ├── config_manager.py        # 运行配置中心（9 大分组 / 常规+高级 / 热更新 / 旧配置迁移）
 │   ├── state_machine.py         # 三态门禁控制器 + 四类行动卡枚举 (ActionType，含固定护甲)
 │   ├── roguelite_deck.py        # 24h 动态积木时间轴引擎（专属卡池 / 作息曲线 / 弹性块拼接）
 │   ├── schedule_mutator.py      # 输入驱动的受限微调（繁忙半途结算 / 睡眠唤醒 / 加钟延展）
@@ -275,6 +275,7 @@ OnlyYou/
 │   ├── user_relation.py         # 三级用户关系 + 单用户态度 + 曾用名/规范称呼 + 好感曲线 + 群聊档案
 │   ├── memory_manager.py        # RAG 分级记忆：四类 memory_type + 语义去重 / Supersede + 混合召回 + 强化门闸 + Forgetting GC
 │   ├── context_budget.py        # 上下文滑窗 + 混合召回 / Rerank / 相关性门闸 + 身份归一注入 + Persona 接管
+│   ├── agent_tools.py           # Agent 函数工具集（5 个 @filter.llm_tool + 按回合裁剪 ToolSet + 频控 / 留痕）
 │   ├── provider_factory.py      # AstrBot Provider 封装（复用/自建、TTS、Embedding、Rerank）
 │   ├── model_hub.py             # 插件自治多角色模型网关（四对话角色 + Embedding/Rerank，按 Soul 读写）
 │   ├── platform_bridge.py       # 平台协同桥（唤醒 / 分段 / 主动语音消息 / 机器人接口探测）

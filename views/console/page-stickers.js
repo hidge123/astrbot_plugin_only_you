@@ -58,7 +58,7 @@
     stats: {},
     knownUmos: [],
     maxFileMb: 5,
-    triggerMode: "inline_tag",
+    triggerMode: "tool_call",
     sendProbability: 60,
     cooldownSeconds: 60,
     allowInBusy: false,
@@ -111,7 +111,18 @@
   }
 
   function modeLabel(mode) {
+    if (mode === "tool_call") return "Agent 工具调用";
     return mode === "post_match" ? "后置自动匹配" : "主模型内联标签";
+  }
+
+  function triggerModeHint(mode) {
+    if (mode === "tool_call") {
+      return "当前为「Agent 工具调用」模式：模型会按需调用 onlyyou_send_sticker 发图，兼容流式输出，也不会泄露 [表情:xxx] 标记；可用性仍受下方发送概率 / 冷却 / 繁忙时段开关约束。";
+    }
+    if (mode === "post_match") {
+      return "当前为「后置自动匹配」模式：文字回复发出后再按语义补一张图，兼容流式输出，但需要配置 Embedding 或决策模型。";
+    }
+    return "当前为「主模型内联标签」旧版模式：模型在回复末尾写 [表情:标签]，由插件替换成图片；流式输出回合会自动停用。建议切换到 Agent 工具调用。";
   }
 
   function findSticker(id) {
@@ -260,6 +271,9 @@
       esc(S.maxFileMb) +
       " MB</span>" +
       (S.allowInBusy ? '<span class="tag tag-muted">繁忙时段可发</span>' : "") +
+      "</div>" +
+      '<div class="text-xs muted mt-8">' +
+      esc(triggerModeHint(S.triggerMode)) +
       "</div>" +
       "</div></div>"
     );
