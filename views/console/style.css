@@ -5815,6 +5815,7 @@ html.dark .confirm-root .overlay-backdrop {
 }
 
 .settings-switch {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 9px;
@@ -5823,10 +5824,20 @@ html.dark .confirm-root .overlay-backdrop {
 }
 
 .settings-switch input {
+  /* 必须有定位祖先与 top/left：否则隐藏 checkbox 的布局位置落在文档流末尾，
+     点击时浏览器会把整个 iframe 视口滚到该位置，造成页面整体上移。 */
   position: absolute;
+  top: 0;
+  left: 0;
+  margin: 0;
   opacity: 0;
   width: 1px;
   height: 1px;
+}
+
+.settings-switch input:focus-visible + .settings-switch-track {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
 }
 
 .settings-switch-track {
