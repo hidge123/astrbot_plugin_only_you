@@ -30,10 +30,17 @@ from types import SimpleNamespace
 # sys.path bootstrap (must happen before any `OnlyYou.*` import)
 # ---------------------------------------------------------------------------
 _TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.dirname(_TESTS_DIR)  # .../Project/OnlyYou
-PROJECT_PARENT = os.path.dirname(PROJECT_ROOT)  # .../Project
+PROJECT_ROOT = os.path.dirname(_TESTS_DIR)  # .../Project/OnlyYou (or repo checkout dir in CI)
+PROJECT_PARENT = os.path.dirname(PROJECT_ROOT)
 if PROJECT_PARENT not in sys.path:
     sys.path.insert(0, PROJECT_PARENT)
+if "OnlyYou" not in sys.modules:
+    import types as _types
+
+    _pkg = _types.ModuleType("OnlyYou")
+    _pkg.__path__ = [PROJECT_ROOT]
+    _pkg.__package__ = "OnlyYou"
+    sys.modules["OnlyYou"] = _pkg
 
 _MODULES = None
 
