@@ -62,7 +62,8 @@ QZONE_SOURCE_TYPES = (
     "MEMORY_ECHO",
 )
 
-#: 自动选源时的权重（只在「有素材」的来源之间分配）。
+#: 自动选源权重（只在「今天还没用过且有素材」的来源之间分配）：
+#: 忙完吐槽 35 / 冲浪有感 30 / 日常碎碎念 20 / 生活感悟 15。
 QZONE_SOURCE_WEIGHTS = {
     "BUSY_AFTERMATH": 35,
     "SURF_THOUGHT": 30,
@@ -673,17 +674,17 @@ class QzonePipeline:
     async def _auto_source_type(
         self, soul_id: str, run: Any, posted_today: set[str]
     ) -> str:
-        """Pick an inspiration source that still has unused material today.
+        """Pick an inspiration source by weight among those with unused material.
 
-        "Fresh event" sources win strictly (plan §3.2: BUSY_AFTERMATH 优先选用,
-        then SURF_THOUGHT); once both are used up the tick falls back to a
-        weighted choice between MEMORY_ECHO and PERSONA_MOMENT.
+        四类素材按权重随机（忙完 35 / 冲浪 30 / 日常 20 / 感悟 15），不再让
+        「当天有繁忙成果」一票否决其它主题（旧逻辑会连续多天只发忙完吐槽）。
+        当天已经用过的来源直接排除，``PERSONA_MOMENT`` 永远可选作为兜底。
         """
-        if "BUSY_AFTERMATH" not in posted_today and self._pick_busy_material(run):
-            return "BUSY_AFTERMATH"
-        if "SURF_THOUGHT" not in posted_today and await self._pick_surf_material(soul_id):
-            return "SURF_THOUGHT"
         available: list[str] = []
+        if "BUSY_AFTERMATH" not in posted_today and self._pick_busy_material(run):
+            available.append("BUSY_AFTERMATH")
+        if "SURF_THOUGHT" not in posted_today and await self._pick_surf_material(soul_id):
+            available.append("SURF_THOUGHT")
         if "MEMORY_ECHO" not in posted_today and await self._pick_memory_material(soul_id):
             available.append("MEMORY_ECHO")
         # PERSONA_MOMENT never runs out of material (pure persona + current time).
