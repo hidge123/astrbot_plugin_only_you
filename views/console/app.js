@@ -22,10 +22,9 @@
   /* 侧栏分组顺序（计划 §⑤ 布局）：组内页面未注册时显示 pending 占位。 */
   var NAV_CONFIG = [
     { label: "运行", pages: ["overview", "schedule"] },
-    { label: "角色", pages: ["character"] },
-    { pages: ["relations"] },
-    { pages: ["memory"] },
-    { pages: ["surfing", "moments", "stickers"] },
+    { label: "角色", pages: ["character", "relations", "memory"] },
+    /* 角色「做什么」：冲浪 / 空间动态 / 表情包都是角色的行为，而不是系统设置。 */
+    { label: "行为", pages: ["surfing", "moments", "stickers"] },
     { label: "系统", pages: ["models", "sessions", "settings"] }
   ];
 

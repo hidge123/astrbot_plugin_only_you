@@ -7,6 +7,7 @@ the ``node`` binary is not available on the machine.
 
 import glob
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -37,6 +38,40 @@ class TestFrontendSyntax(unittest.TestCase):
                     "%s\n%s" % (os.path.basename(path), (result.stderr or "").strip())
                 )
         assert failures == [], "\n\n".join(failures)
+
+    def test_sidebar_groups_pages_under_expected_sections(self):
+        """侧栏分组：角色行为（冲浪 / 动态 / 表情包）归入「行为」，不再混进「角色」。
+
+        NAV_CONFIG 是侧栏唯一真源；每个 PAGE_META 页面必须恰好出现一次，
+        避免未命名分组把「关系 / 记忆 / 冲浪」错误地挂在「角色」标题下。
+        """
+        with open(os.path.join(CONSOLE_DIR, "app.js"), "r", encoding="utf-8") as handle:
+            source = handle.read()
+
+        nav_match = re.search(r"var NAV_CONFIG = \[(.*?)\];", source, re.S)
+        assert nav_match, "NAV_CONFIG not found in app.js"
+        groups = []
+        for label, pages in re.findall(
+            r'\{\s*(?:label:\s*"([^"]+)",\s*)?pages:\s*\[([^\]]*)\]\s*\}',
+            nav_match.group(1),
+        ):
+            groups.append((label, re.findall(r'"([^"]+)"', pages)))
+
+        assert [label for label, _ in groups] == ["运行", "角色", "行为", "系统"]
+        mapping = {label: pages for label, pages in groups}
+        assert mapping["运行"] == ["overview", "schedule"]
+        assert mapping["角色"] == ["character", "relations", "memory"]
+        assert mapping["行为"] == ["surfing", "moments", "stickers"]
+        assert mapping["系统"] == ["models", "sessions", "settings"]
+
+        meta_match = re.search(r"var PAGE_META = \{(.*?)\n  \};", source, re.S)
+        assert meta_match, "PAGE_META not found in app.js"
+        known_pages = set(
+            re.findall(r"^\s*(\w+): \{ title:", meta_match.group(1), re.M)
+        )
+        flattened = [page for _, pages in groups for page in pages]
+        assert len(flattened) == len(set(flattened)), "duplicate page in NAV_CONFIG"
+        assert set(flattened) == known_pages
 
     def test_index_html_scripts_exist(self):
         index_path = os.path.join(CONSOLE_DIR, "index.html")
