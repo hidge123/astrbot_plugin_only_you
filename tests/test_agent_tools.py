@@ -530,6 +530,32 @@ class TestPublishQzoneTool(AgentToolTestBase):
         pipeline.publish_gate = _gate
         pipeline.publish_post = _publish
 
+    async def test_default_min_tier_is_admin_only(self):
+        """未显式配置 min_tier 时默认 3：L2 被拦、L3（管理员级）可用。"""
+        self.plugin.config_manager = None
+        self.plugin.config = {
+            "agent_tools_config": {"tool_publish_qzone_enabled": True}
+        }
+        content = "今天天气很好，想出门走走，看看街边慢慢变黄的树叶"
+        l2_event = _Event()
+        await self.prepare(
+            l2_event,
+            _slot(self.mods.state_machine.ActionType.IDLE_ROAM),
+            user=_User(tier=2),
+        )
+        blocked = await self.toolkit.publish_qzone(l2_event, content)
+        assert "关系还不够熟" in blocked
+        assert self.published == []
+        l3_event = _Event()
+        await self.prepare(
+            l3_event,
+            _slot(self.mods.state_machine.ActionType.IDLE_ROAM),
+            user=_User(tier=3),
+        )
+        allowed = await self.toolkit.publish_qzone(l3_event, content)
+        assert "已经发到" in allowed
+        assert len(self.published) == 1
+
     async def test_l1_user_is_blocked(self):
         event = _Event()
         await self.prepare(
@@ -647,7 +673,7 @@ class TestAgentToolConfigAndRegistration(unittest.TestCase):
         assert fields["tool_get_schedule_enabled"].default is True
         assert fields["tool_publish_qzone_enabled"].default is False
         assert fields["sticker_tool_send_timing"].default == "after_text"
-        assert fields["tool_publish_qzone_min_tier"].default == 2
+        assert fields["tool_publish_qzone_min_tier"].default == 3
         sticker_mode = cm.SECTION_MAP["stickers"].field_map()["sticker_trigger_mode"]
         assert sticker_mode.default == "tool_call"
         assert [option["value"] for option in sticker_mode.options][0] == "tool_call"

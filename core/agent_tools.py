@@ -467,7 +467,7 @@ class AgentToolKit:
             if _action_type(action_type) not in (ActionType.SURF, ActionType.IDLE_ROAM):
                 # Only IDLE blocks (SURF / IDLE_ROAM) may publish a post.
                 return False
-            min_tier = _cfg_int(self.plugin, "tool_publish_qzone_min_tier", 2, 1, 3)
+            min_tier = _cfg_int(self.plugin, "tool_publish_qzone_min_tier", 3, 1, 3)
             if _user_tier(user) < min_tier:
                 return False
             gate = getattr(pipeline, "publish_gate", None)
@@ -944,7 +944,7 @@ class AgentToolKit:
         action = _action_type(context.get("action_type"))
         if action not in (ActionType.IDLE_ROAM, ActionType.SURF):
             return "现在不在空闲状态，不方便发空间说说，本次没有发布。"
-        min_tier = _cfg_int(self.plugin, "tool_publish_qzone_min_tier", 2, 1, 3)
+        min_tier = _cfg_int(self.plugin, "tool_publish_qzone_min_tier", 3, 1, 3)
         if _user_tier(user) < min_tier:
             return "这段对话的关系还不够熟，不适合公开分享到空间，本次没有发布。"
         if not _bump_call_count(event, "onlyyou_publish_qzone"):

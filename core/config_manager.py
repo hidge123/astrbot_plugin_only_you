@@ -516,8 +516,8 @@ def build_sections() -> tuple[ConfigSection, ...]:
                    {"value": "after_text", "label": "先文字后配图（自然节奏）"},
                    {"value": "immediate", "label": "立即先发图"},
                ), advanced=True),
-            _f("tool_publish_qzone_min_tier", "发说说最低关系等级", "int", 2,
-               "允许在对话中触发发空间说说的最低用户关系等级：1=L1普通 / 2=◆L2重要熟人 / 3=★L3核心用户。",
+            _f("tool_publish_qzone_min_tier", "发说说最低关系等级", "int", 3,
+               "允许在对话中触发发空间说说的最低用户关系等级：1=L1普通 / 2=◆L2重要熟人 / 3=★L3核心用户（管理员级）。默认 3，即仅管理员可用。",
                1, 3, "级", True),
         ),
     )

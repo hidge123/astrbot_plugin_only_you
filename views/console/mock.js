@@ -764,7 +764,7 @@
           { value: "after_text", label: "先文字后配图（自然节奏）" },
           { value: "immediate", label: "立即先发图" }
         ]],
-        ["tool_publish_qzone_min_tier", "发说说最低关系等级", "int", 2, true, 1, 3, "级"]
+        ["tool_publish_qzone_min_tier", "发说说最低关系等级", "int", 3, true, 1, 3, "级"]
       ]
     }
   ];
