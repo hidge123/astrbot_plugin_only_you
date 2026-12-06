@@ -479,7 +479,7 @@ docker start astrbot
 
 - **纯加法迁移**：启动时幂等创建 `stickers` 表与 `<数据目录>/stickers/<safe_soul_id>/` 目录，并在 `runtime_config` 补齐 `stickers_config` / `agent_tools_config` 两组字段；旧库 / 旧 Soul 缺少这些键时按默认值运行，无需手工迁移。
 - **表情包**：Pages「表情包」页按角色上传 / AI 标注 / 启停 / 删除 / 测试发送；默认 `sticker_trigger_mode=tool_call`，由 `onlyyou_send_sticker` 工具按需发图并兼容流式；旧版 `inline_tag` 与 `post_match` 仍可选。GIF / 动态 WebP 按原始二进制保存，不做 Canvas 重绘。
-- **Agent 工具集**：`agent_tools_config.agent_tools_enabled` 默认开；表情包 / 记忆检索 / 记忆写入 / 日程查询默认开，空间发说说默认关（`tool_publish_qzone_enabled=false`）。按回合裁剪 ToolSet，不影响 MCP / 内置 / 子 Agent 工具；关闭总开关后与旧版行为一致。
+- **Agent 工具集**：`agent_tools_config.agent_tools_enabled` 默认开；表情包 / 记忆检索 / 记忆写入 / 日程查询默认开，空间发说说默认关（`tool_publish_qzone_enabled=false`），且最低关系等级默认 3（`tool_publish_qzone_min_tier=3`，仅管理员级可用）。按回合裁剪 ToolSet，不影响 MCP / 内置 / 子 Agent 工具；关闭总开关后与旧版行为一致。
 - **控制台**：侧栏新增「行为」分组（冲浪 / 动态 / 表情包），设置页只保留顶栏一个保存入口；用户主显示名改为稳定值（群名片 / 绑定账号昵称只进曾用名），已有用户不会自动改名。
 - **回滚**：旧版会忽略 `stickers` 表、`stickers/` 目录与两组新配置；回退前建议备份 `only_you.db`、`souls/` 与 `stickers/`。
 

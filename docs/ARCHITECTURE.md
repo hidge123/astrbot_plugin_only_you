@@ -587,7 +587,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 | `onlyyou_recall_memory` | 总开关 + 单项开关 + 分级记忆开启 | 复用混合召回 + Embedding + Rerank，Top 5；单轮 2 次；仅当前 Soul 作用域 |
 | `onlyyou_save_memory` | 同上 | 统一写 Tier 2（`importance` 钳制 1~8），绝不直写 T3；单轮 2 条；绑定当前发言人 `global_uid` |
 | `onlyyou_get_schedule` | 总开关 + 单项开关 | 输出今日 24h 时间轴、当前块进度、已完成繁忙成果与「接下来」 |
-| `onlyyou_publish_qzone` | 总开关 + 单项开关、空间开启、IDLE、关系等级 ≥ `tool_publish_qzone_min_tier`、每日上限/冷却通过 | 单轮 1 条、20~120 字纯文字、`source_type=AGENT_TOOL`；发布后落库并写 T1 / 空间摘要 |
+| `onlyyou_publish_qzone` | 总开关 + 单项开关、空间开启、IDLE、关系等级 ≥ `tool_publish_qzone_min_tier`（默认 3 = ★L3/管理员）、每日上限/冷却通过 | 单轮 1 条、20~120 字纯文字、`source_type=AGENT_TOOL`；发布后落库并写 T1 / 空间摘要 |
 
 **按回合安全裁剪**：`@filter.llm_tool` 是插件级静态注册，`prepare_request_tools` 在
 `on_llm_request` 阶段对 `req.func_tool` 做回合级浅拷贝（优先 `get_full_tool_set()`，否则
