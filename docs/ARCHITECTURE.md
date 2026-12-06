@@ -509,7 +509,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 2. **空间 → 聊天的单向短期印象桥接**：`SessionBuffer._recent_qzone_events`（按 `soul_id` 隔离，最多 5 条、TTL 24h）保存一行紧凑摘要；`ContextBudgetManager` 在 `IDLE` 状态区紧随「刚刷完的视频」注入 `[🌟 你近期的 QQ 空间动态与好友互动]`，**不伪造 `user/assistant` 轮次**。
 3. **长期记忆沉淀与好感联动**：Bot 自己的说说写 `T1`（`importance=3`，48h 自然淡忘）；好友高信息量说说 / 深度互评写该用户关联的 `T1`（`importance=4`）；有效互动按 `+0.3` 结算好感（同一冷却与每日上限）。
 
-**四类纯文字灵感源**（`qzone/pipeline.py`）：`BUSY_AFTERMATH`（今日已结算繁忙成果）/ `SURF_THOUGHT`（`surfing_history.score >= 85`）/ `PERSONA_MOMENT`（时段氛围 + 角色卡生活细节）/ `MEMORY_ECHO`（近期 T2 记忆，严格脱敏）。自动选源时同一天同一来源不重复（`qzone_posts.source_type` 落库判定），模型不可用时使用确定性兜底文案。
+**四类纯文字灵感源**（`qzone/pipeline.py`）：`BUSY_AFTERMATH`（今日已结算繁忙成果）/ `SURF_THOUGHT`（`surfing_history.score >= 85`）/ `PERSONA_MOMENT`（时段氛围 + 角色卡生活细节）/ `MEMORY_ECHO`（近期 T2 记忆，严格脱敏）。自动选源在「今天还没用过且有素材」的来源之间**按权重随机**（忙完吐槽 35 / 冲浪有感 30 / 日常碎碎念 20 / 生活感悟 15，`QZONE_SOURCE_WEIGHTS`），同一天同一来源不重复（`qzone_posts.source_type` 落库判定），模型不可用时使用确定性兜底文案。
 
 **发说说三重门闸**：每日上限 `qzone_post_daily_max`（2）+ 冷却 `qzone_post_cooldown_minutes`（360）+ 触发概率 `qzone_post_trigger_probability`（30%），仅在 `BotState.IDLE` 心跳触发；Pages / 指令的手动发布走 `force=True` 跳过门闸。
 

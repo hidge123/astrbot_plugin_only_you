@@ -887,25 +887,54 @@ class TestQzonePipelineDrafts(QzonePipelineTestBase):
         assert draft["content"]
         assert draft["fallback"] is True
 
-    async def test_auto_source_skips_already_posted_sources(self):
+    async def test_auto_source_is_weighted_across_available_material(self):
+        """自动选源改为按权重随机，不再让「忙完」一票否决其它主题。"""
         plugin, _api = await self.build()
         pipeline = plugin.qzone_pipeline
-        soul = await self.soul()
+        run = make_run()
+        run.slots[2].busy_settled = True
+        run.slots[2].completion_result = "总算把稿子交了，手腕快断了"
+        # 只有繁忙素材时，权重表里只有一个候选，必然选它。
+        assert await pipeline._auto_source_type("soul_qz", run, set()) == "BUSY_AFTERMATH"
+        # 补上冲浪与记忆素材后，四类主题都应当被抽到。
+        await self.db.execute(
+            "INSERT INTO surfing_history (soul_id, video_id, platform, title, author, "
+            "commentary, visual_notes, score, watched_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            ("soul_qz", "BV_weight", "bilibili", "猫猫尝雪", "喵星人",
+             "笑死我了", "猫舔雪", 92, int(time.time())),
+        )
+        await plugin.memory_manager.add_memory(
+            soul_id="soul_qz",
+            content="阿泽最近在准备数电考试，压力很大",
+            keywords="数电,备考",
+            importance=6,
+            memory_tier=2,
+        )
+        pipeline.rng = random.Random(20261206)
+        seen = {
+            await pipeline._auto_source_type("soul_qz", run, set())
+            for _ in range(300)
+        }
+        assert seen == {
+            "BUSY_AFTERMATH",
+            "SURF_THOUGHT",
+            "PERSONA_MOMENT",
+            "MEMORY_ECHO",
+        }, seen
+        # 当天已经用过的来源仍然被排除，只剩人设日常兜底。
+        posted = {"BUSY_AFTERMATH", "SURF_THOUGHT", "MEMORY_ECHO"}
+        for _ in range(20):
+            assert await pipeline._auto_source_type("soul_qz", run, posted) == "PERSONA_MOMENT"
+
+    async def test_posted_source_is_skipped_by_database(self):
+        plugin, _api = await self.build()
+        pipeline = plugin.qzone_pipeline
         now = time.time()
         await pipeline._insert_post(
             "soul_qz", "tid_busy", "10001", True, "BUSY_AFTERMATH", "忙完了", int(now)
         )
-        run = make_run()
-        run.slots[2].busy_settled = True
-        run.slots[2].completion_result = "总算把稿子交了"
         posted = await pipeline._posted_sources_today("soul_qz", now)
-        assert "BUSY_AFTERMATH" in posted
-        source = await pipeline._auto_source_type("soul_qz", run, posted)
-        assert source != "BUSY_AFTERMATH"
-        # With the event source already used, a fresh busy result is preferred
-        # strictly (plan §3.2) rather than weighted against persona topics.
-        source = await pipeline._auto_source_type("soul_qz", run, set())
-        assert source == "BUSY_AFTERMATH"
+        assert posted == {"BUSY_AFTERMATH"}
 
     async def test_generated_text_normalization(self):
         normalize = QzonePipeline.normalize_generated_text
