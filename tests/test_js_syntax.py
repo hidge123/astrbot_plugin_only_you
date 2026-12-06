@@ -73,6 +73,20 @@ class TestFrontendSyntax(unittest.TestCase):
         assert len(flattened) == len(set(flattened)), "duplicate page in NAV_CONFIG"
         assert set(flattened) == known_pages
 
+    def test_settings_page_has_a_single_save_action(self):
+        """设置页只保留顶栏一个「保存修改」，不再渲染底部重复保存栏。"""
+        with open(
+            os.path.join(CONSOLE_DIR, "page-settings.js"), "r", encoding="utf-8"
+        ) as handle:
+            source = handle.read()
+        assert "settings-savebar" not in source
+        assert source.count('type="button" data-action="save-settings"') == 1
+        with open(
+            os.path.join(CONSOLE_DIR, "style.css"), "r", encoding="utf-8"
+        ) as handle:
+            css = handle.read()
+        assert ".settings-savebar" not in css
+
     def test_index_html_scripts_exist(self):
         index_path = os.path.join(CONSOLE_DIR, "index.html")
         with open(index_path, "r", encoding="utf-8") as handle:
