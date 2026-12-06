@@ -9,6 +9,7 @@ persisted in ``plugin_settings["group_profiles"]``: it backs the console
 import copy
 import json
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -597,6 +598,45 @@ class UserRelationManager:
             return UserTier.L3_CORE
         return None
 
+    @staticmethod
+    def _event_sender_names(event: Any) -> tuple[str, str, list[str]]:
+        """Return ``(stable_name, observed_name, alias_candidates)`` for an event.
+
+        AstrBot's ``get_sender_name()`` resolves to the OneBot ``sender.card`` for
+        group messages (a per-group nickname), while ``raw_message.sender.nickname``
+        is the account-level nickname shared by every group / private chat. The
+        relations page must not flicker as the user talks in different groups, so
+        the account nickname is the display-name candidate and the group card is
+        only recorded as an alias.
+        """
+        observed = ""
+        if hasattr(event, "get_sender_name"):
+            observed = str(event.get_sender_name() or "").strip()
+
+        stable = ""
+        card = ""
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        getter = getattr(raw, "get", None)
+        sender = getter("sender") if callable(getter) else None
+        if isinstance(sender, Mapping):
+            stable = str(sender.get("nickname") or "").strip()
+            card = str(sender.get("card") or "").strip()
+        elif sender is not None:
+            stable = str(getattr(sender, "nickname", "") or "").strip()
+            card = str(getattr(sender, "card", "") or "").strip()
+
+        if not stable:
+            stable = observed
+        if not observed:
+            observed = stable
+
+        aliases: list[str] = []
+        for candidate in (card, observed):
+            text = str(candidate or "").strip()
+            if text and text != stable and text not in aliases:
+                aliases.append(text)
+        return stable, observed, aliases
+
     async def resolve_user(
         self,
         event: Any,
@@ -610,9 +650,12 @@ class UserRelationManager:
         v2.12: **does not bump affinity by default** — mere message arrival is not a
         conversation. ``on_llm_response_hook`` settles a real reply turn through
         :meth:`record_effective_interaction` instead.
+
+        The primary display name is **sticky** for existing identities: incoming
+        group cards / nicknames from linked accounts are recorded as aliases and
+        never overwrite it. Only an explicit console edit renames the user.
         """
         sender_id = ""
-        sender_name = "群友"
         umo = getattr(event, "unified_msg_origin", None)
         is_admin = False
 
@@ -621,10 +664,10 @@ class UserRelationManager:
         if not sender_id:
             sender_id = str(getattr(event, "sender_id", "") or "anonymous").strip()
 
-        if hasattr(event, "get_sender_name"):
-            sender_name = str(event.get_sender_name() or sender_id).strip()
-        if not sender_name:
-            sender_name = sender_id
+        stable_name, _observed_name, alias_names = self._event_sender_names(event)
+        # An event without any sender name (offline FakeEvent) keeps the historical
+        # uid fallback instead of creating a "群友" identity for everyone.
+        display_name = stable_name or sender_id
 
         if hasattr(event, "is_admin"):
             try:
@@ -634,12 +677,14 @@ class UserRelationManager:
 
         return await self.get_or_create_user(
             user_id=sender_id,
-            display_name=sender_name,
+            display_name=display_name,
             umo=umo,
             is_event_admin=is_admin,
             bump_interaction=bump_interaction,
             platform_id=_platform_id_from_umo(umo),
             soul_id=soul_id,
+            alias_names=alias_names,
+            update_display_name=False,
         )
 
     # ------------------------------------------------------------------
@@ -1000,6 +1045,9 @@ class UserRelationManager:
         bump_interaction: bool = False,
         platform_id: Optional[str] = None,
         soul_id: Optional[str] = None,
+        *,
+        alias_names: Optional[list[Any]] = None,
+        update_display_name: bool = True,
     ) -> UserProfile:
         """Get or create a UserProfile by platform identity (identity + per-Soul relation).
 
@@ -1010,6 +1058,12 @@ class UserRelationManager:
         consent) — the legacy global ``nickname`` / ``attitude`` belong to another
         role and are never inherited. Without ``soul_id`` the legacy ``users``
         columns are used (backward compatibility).
+
+        ``update_display_name=False`` keeps an existing identity's display name
+        stable and only records the observed name(s) as aliases; ``resolve_user``
+        uses it so per-group cards / linked-account nicknames cannot make the
+        relations page flicker. Explicit callers (console rename / merge) keep
+        the historical rename behavior (default ``True``).
         """
         uid = str(user_id).strip() or "anonymous"
         name = (display_name or uid).strip()
@@ -1036,15 +1090,24 @@ class UserRelationManager:
 
         requested_name = (display_name or "").strip()
         if requested_name and requested_name != profile.global_uid:
-            # v2.12: a renamed user keeps their previous display name as an alias so
-            # the same person is never split into two memory subjects.
-            if (
-                profile.display_name
-                and requested_name != profile.display_name
-                and profile.display_name != profile.global_uid
-            ):
-                self._remember_alias(profile, profile.display_name)
-            profile.display_name = requested_name
+            current_name = (profile.display_name or "").strip()
+            if not current_name or current_name == profile.global_uid:
+                # Placeholder profile (created programmatically without a name).
+                profile.display_name = requested_name
+            elif requested_name != current_name:
+                if update_display_name:
+                    # v2.12 explicit/manual rename: keep the previous name as an
+                    # alias so the same person is never split into two subjects.
+                    self._remember_alias(profile, current_name)
+                    profile.display_name = requested_name
+                else:
+                    # Message-driven resolution: the primary display name is
+                    # sticky; group cards / linked-account nicknames are aliases.
+                    self._remember_alias(profile, requested_name)
+        for alias_name in alias_names or []:
+            candidate = str(alias_name or "").strip()
+            if candidate and candidate != profile.display_name:
+                self._remember_alias(profile, candidate)
 
         if soul:
             await self._ensure_relation_row(soul, profile)

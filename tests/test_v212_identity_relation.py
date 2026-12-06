@@ -12,6 +12,7 @@
 """
 
 import unittest
+from types import SimpleNamespace
 
 from _helpers import (
     DatabaseAsyncTestCase,
@@ -92,6 +93,134 @@ class TestAliases(RelationTestBase):
     async def test_platform_accounts_are_not_treated_as_aliases(self):
         profile = await self._make("u-1", "qq bot:12345", soul_id="soul-a")
         assert all(":" not in alias for alias in profile.aliases)
+
+
+class _RawSenderEvent:
+    """AstrMessageEvent stand-in carrying OneBot ``sender`` account + card names."""
+
+    def __init__(self, umo, sender_id, nickname="", card="", sender_name=""):
+        self.unified_msg_origin = umo
+        self._sender_id = sender_id
+        self._sender_name = sender_name or card or nickname
+        self.message_obj = SimpleNamespace(
+            raw_message={
+                "sender": {
+                    "user_id": sender_id,
+                    "nickname": nickname,
+                    "card": card,
+                }
+            }
+        )
+
+    def get_sender_id(self):
+        return self._sender_id
+
+    def get_sender_name(self):
+        return self._sender_name
+
+    def is_admin(self):
+        return False
+
+
+class TestStableDisplayName(RelationTestBase):
+    """The relations page must not flicker with group cards / linked accounts."""
+
+    async def test_group_card_changes_keep_display_name_stable(self):
+        first = await self.relation.resolve_user(
+            _RawSenderEvent(
+                "qq bot:GroupMessage:1001",
+                "2975066889",
+                nickname="hidge",
+                card="管理员",
+            ),
+            soul_id="soul-a",
+        )
+        assert first.display_name == "hidge"
+        assert "管理员" in first.aliases
+
+        second = await self.relation.resolve_user(
+            _RawSenderEvent(
+                "qq bot:GroupMessage:1002",
+                "2975066889",
+                nickname="hidge",
+                card="测试管理员",
+            ),
+            soul_id="soul-a",
+        )
+        assert second.display_name == "hidge"
+        assert "管理员" in second.aliases
+        assert "测试管理员" in second.aliases
+        # Private chat (no card) must keep the same stable name too.
+        private = await self.relation.resolve_user(
+            _RawSenderEvent(
+                "qq bot:FriendMessage:2975066889",
+                "2975066889",
+                nickname="hidge",
+            ),
+            soul_id="soul-b",
+        )
+        assert private.display_name == "hidge"
+        assert private.global_uid == second.global_uid
+
+    async def test_linked_account_does_not_rename_identity(self):
+        await self.relation.get_or_create_user(
+            "qq bot:42", "阿一", soul_id="soul-a"
+        )
+        await self.relation.update_user_details(
+            "qq bot:42",
+            platform_ids=["qq bot:42", "telegram:42"],
+            soul_id="soul-a",
+        )
+        user = await self.relation.resolve_user(
+            _RawSenderEvent(
+                "telegram:FriendMessage:42",
+                "42",
+                nickname="hidge_TG",
+            )
+        )
+        assert user.global_uid == "qq bot:42"
+        assert user.display_name == "阿一"
+        assert "hidge_TG" in user.aliases
+
+        again = await self.relation.get_user("qq bot:42", soul_id="soul-a")
+        assert again.display_name == "阿一"
+
+    async def test_new_profile_prefers_account_nickname_over_group_card(self):
+        user = await self.relation.resolve_user(
+            _RawSenderEvent(
+                "qq bot:GroupMessage:2001",
+                "10086",
+                nickname="稳定昵称",
+                card="临时群名片",
+            )
+        )
+        assert user.display_name == "稳定昵称"
+        assert "临时群名片" in user.aliases
+
+    async def test_explicit_rename_still_wins_and_keeps_alias(self):
+        await self.relation.resolve_user(
+            _RawSenderEvent(
+                "qq bot:GroupMessage:3001",
+                "777",
+                nickname="hello",
+                card="群甲",
+            )
+        )
+        renamed = await self.relation.update_user_details(
+            "qq bot:777", display_name="老大"
+        )
+        assert renamed.display_name == "老大"
+        assert "hello" in renamed.aliases
+        # A later message must not undo the explicit rename.
+        after = await self.relation.resolve_user(
+            _RawSenderEvent(
+                "qq bot:GroupMessage:3002",
+                "777",
+                nickname="hello",
+                card="群乙",
+            )
+        )
+        assert after.display_name == "老大"
 
 
 # ---------------------------------------------------------------------------
