@@ -734,9 +734,10 @@
       description: "角色表情包的触发方式、发送概率、冷却与提示词注入预算（图库按角色在表情包页管理）。",
       group: "stickers_config",
       fields: [
-        ["sticker_trigger_mode", "触发模式", "select", "inline_tag", false, null, null, "", [
-          { value: "inline_tag", label: "主模型内联标签（推荐）" },
-          { value: "post_match", label: "后置自动匹配（兼容流式）" }
+        ["sticker_trigger_mode", "触发模式", "select", "tool_call", false, null, null, "", [
+          { value: "tool_call", label: "Agent 工具调用（推荐，兼容流式）" },
+          { value: "post_match", label: "后置自动匹配（适合无工具调用的小模型）" },
+          { value: "inline_tag", label: "主模型内联标签（旧版兼容）" }
         ]],
         ["sticker_send_probability", "发送概率", "int", 60, false, 0, 100, "%"],
         ["sticker_cooldown_seconds", "单会话冷却", "int", 60, false, 0, 3600, "秒"],
@@ -744,6 +745,26 @@
         ["sticker_recent_avoid_count", "防复读窗口", "int", 3, true, 0, 20, "张"],
         ["sticker_inject_max_items", "清单注入上限", "int", 24, true, 1, 100, "条"],
         ["sticker_max_file_mb", "单张体积上限", "int", 5, true, 1, 20, "MB"]
+      ]
+    },
+    {
+      id: "agent_tools",
+      title: "Agent 工具",
+      icon: "wrench",
+      description: "让模型自主调用 OnlyYou 工具（发表情包 / 检索记忆 / 记下信息 / 查日程 / 发空间说说），并按角色与状态动态显隐。",
+      group: "agent_tools_config",
+      fields: [
+        ["agent_tools_enabled", "启用 Agent 工具集", "bool", true],
+        ["tool_send_sticker_enabled", "发送表情包", "bool", true],
+        ["tool_recall_memory_enabled", "深度检索记忆", "bool", true],
+        ["tool_save_memory_enabled", "当场记下记忆", "bool", true],
+        ["tool_get_schedule_enabled", "查询今日日程", "bool", true],
+        ["tool_publish_qzone_enabled", "发布空间说说", "bool", false],
+        ["sticker_tool_send_timing", "表情包发出顺序", "select", "after_text", true, null, null, "", [
+          { value: "after_text", label: "先文字后配图（自然节奏）" },
+          { value: "immediate", label: "立即先发图" }
+        ]],
+        ["tool_publish_qzone_min_tier", "发说说最低关系等级", "int", 2, true, 1, 3, "级"]
       ]
     }
   ];
@@ -3797,7 +3818,7 @@
       stats: stickerStatsOf(state),
       known_umos: knownUmos(),
       max_file_mb: 5,
-      trigger_mode: "inline_tag",
+      trigger_mode: "tool_call",
       send_probability: 60,
       cooldown_seconds: 60,
       allow_in_busy: false,

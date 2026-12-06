@@ -130,6 +130,7 @@ html[data-theme="dark"] {
 html,
 body {
   height: 100%;
+  overflow: hidden;
 }
 
 body {
@@ -225,7 +226,13 @@ pre {
 .app-shell {
   display: flex;
   flex-direction: column;
-  height: 100vh;
+  /*
+   * 插件页运行在 AstrBot Dashboard 的 sandbox iframe 内。
+   * 固定到 iframe 视口，避免焦点 / 宿主滚动把整个外壳（含顶栏）滚出可视区。
+   */
+  position: fixed;
+  inset: 0;
+  height: auto;
   overflow: hidden;
 }
 
@@ -495,6 +502,11 @@ pre {
   flex: 1;
   min-width: 0;
   overflow-y: auto;
+  /*
+   * 设置页切换开关时脏标记 / 字段高度可能有 1px 级变化，
+   * 关闭滚动锚定避免浏览器自动调整 scrollTop 造成页面“往上跳”。
+   */
+  overflow-anchor: none;
   background: var(--bg);
   padding: 20px 24px 44px;
 }
@@ -5533,7 +5545,7 @@ html.dark .confirm-root .overlay-backdrop {
 
 .settings-tabs {
   position: sticky;
-  top: 8px;
+  top: 50px;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -5592,6 +5604,26 @@ html.dark .confirm-root .overlay-backdrop {
 
 .settings-main {
   min-width: 0;
+}
+
+.settings-page-head {
+  position: sticky;
+  top: 0;
+  z-index: 25;
+  padding: 6px 0;
+  margin: -6px 0;
+  background: var(--bg);
+}
+
+.settings-dirty-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 88px;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--warning);
 }
 
 .settings-toolbar {
@@ -5700,23 +5732,33 @@ html.dark .confirm-root .overlay-backdrop {
 .settings-field-meta {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  min-width: 0;
+  min-height: 17px;
   gap: 7px;
   margin-top: 4px;
 }
 
 .settings-key {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 10.5px;
   color: var(--text-3);
 }
 
 .settings-default {
+  flex: 0 0 auto;
+  white-space: nowrap;
   font-size: 10.5px;
   color: var(--text-3);
 }
 
 .settings-modified {
   display: none;
+  flex: 0 0 auto;
   padding: 0 6px;
   height: 17px;
   line-height: 17px;
@@ -5773,6 +5815,7 @@ html.dark .confirm-root .overlay-backdrop {
 }
 
 .settings-switch {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 9px;
@@ -5781,10 +5824,20 @@ html.dark .confirm-root .overlay-backdrop {
 }
 
 .settings-switch input {
+  /* 必须有定位祖先与 top/left：否则隐藏 checkbox 的布局位置落在文档流末尾，
+     点击时浏览器会把整个 iframe 视口滚到该位置，造成页面整体上移。 */
   position: absolute;
+  top: 0;
+  left: 0;
+  margin: 0;
   opacity: 0;
   width: 1px;
   height: 1px;
+}
+
+.settings-switch input:focus-visible + .settings-switch-track {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
 }
 
 .settings-switch-track {
@@ -5905,8 +5958,16 @@ html.dark .confirm-root .overlay-backdrop {
 
 .settings-save-note {
   margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 11px;
   color: var(--text-3);
+}
+
+.settings-savebar-btn {
+  flex: 0 0 auto;
 }
 
 /* ---------- 角色卡页：#1 / #2 / #12 ---------- */

@@ -743,14 +743,14 @@ class TestStickerConfigSchema(unittest.TestCase):
         assert section.storage_group == "stickers_config"
         fields = section.field_map()
         assert fields["sticker_trigger_mode"].type == "select"
-        assert fields["sticker_trigger_mode"].default == "inline_tag"
+        assert fields["sticker_trigger_mode"].default == "tool_call"
         assert fields["sticker_send_probability"].default == 60
         assert fields["sticker_cooldown_seconds"].default == 60
         assert fields["sticker_allow_in_busy"].default is False
         coerce = mods.config_manager.coerce_field_value
         mode = fields["sticker_trigger_mode"]
         assert coerce(mode, "post_match") == "post_match"
-        assert coerce(mode, "garbage") == "inline_tag"
+        assert coerce(mode, "garbage") == "tool_call"
         schema = mods.config_manager.PluginConfigManager.schema
         # schema() is an instance method; build a lightweight instance over a fake DB.
         manager = mods.config_manager.PluginConfigManager(SimpleNamespace(), {})
@@ -761,7 +761,7 @@ class TestStickerConfigSchema(unittest.TestCase):
             for field in section_dict["fields"]
             if field["key"] == "sticker_trigger_mode"
         )
-        assert item["options"][0]["value"] == "inline_tag"
+        assert item["options"][0]["value"] == "tool_call"
 
 
 class StickerApiTest(DatabaseAsyncTestCase):
@@ -807,7 +807,7 @@ class StickerApiTest(DatabaseAsyncTestCase):
         assert data["stats"]["total"] == 0
         assert data["stickers_enabled"] is True
         assert data["max_file_mb"] == 5
-        assert data["trigger_mode"] == "inline_tag"
+        assert data["trigger_mode"] == "tool_call"
         assert "known_umos" in data
 
     async def test_upload_update_toggle_preview_delete_flow(self):

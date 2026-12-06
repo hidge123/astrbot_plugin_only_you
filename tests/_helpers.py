@@ -51,6 +51,7 @@ def load_plugin_modules():
     if _MODULES is not None:
         return _MODULES
 
+    import OnlyYou.core.agent_tools as agent_tools
     import OnlyYou.core.character_card as character_card
     import OnlyYou.core.config_manager as config_manager
     import OnlyYou.core.decision_model as decision_model
@@ -76,6 +77,7 @@ def load_plugin_modules():
     import OnlyYou.surfing.pipeline as surfing_pipeline
 
     _MODULES = SimpleNamespace(
+        agent_tools=agent_tools,
         character_card=character_card,
         config_manager=config_manager,
         decision_model=decision_model,
