@@ -293,6 +293,7 @@ L1 普通用户即使重要度 8 也只能进 T2；`episode` / `state` 永远不
 - `proactive_enabled` 在 v2.11 加入：`user_relations` 为权威值，`users` 同名列作为无 Soul 调用的 legacy 回退；合并账号时按**双方都允许才开启**的 AND 语义。
 - 合并用户只能从**当前角色**的关系列表下拉选择；删除默认只删当前角色关系，全部角色都无关系行时才删全局身份；记忆不随用户档案删除。
 - **身份归一（v2.12）**：用户改名时旧 `display_name` 自动收入 `aliases`（上限 10 条、单条 <= 40 字、过滤平台账号）；`canonical_name` 优先取角色专属 `nickname`，其次主 `display_name`，最后 `global_uid`。滑窗 transcript、记忆提炼与关系上下文统一使用规范称呼。
+- **主显示名稳定**：`resolve_user` 只在**首次创建身份**时写入 `display_name`（优先 OneBot `sender.nickname` 账号昵称，而非 `sender.card` 群名片），此后消息到达只把群名片 / 绑定账号昵称追加进 `aliases`，绝不覆盖主显示名；只有关系页显式改名（`users/update` 传 `display_name`）才更新。这样同一账号在不同群、同一用户绑定多个平台账号时，关系页名称不会闪变。
 - **孤立记忆归并**：关系页修改 `platform_ids` 或合并用户时，`users` / `user_relations` 主键不变，`memories.user_id` 指向旧账号 / 曾用名的孤儿记忆自动改写到主 `global_uid`。
 - **历史裸 ID 迁移**：启动时一次性把 `memories.user_id` 中的裸平台 uid（如 `"42"`）与曾用名归并到唯一确定的 `global_uid`（`legacy_memory_user_ids_migrated_v1` 幂等 flag）；Native uid 同时属于多个用户的歧义行不自动改写。
 
