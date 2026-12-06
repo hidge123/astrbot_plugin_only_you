@@ -11,6 +11,6 @@ help: |
   /onlyyou qzone [status|post|check] - QQ 空间连接状态 / 立即发一条说说 / 立即巡检评论与好友动态
   /onlyyou unread [list|flush|clear] - 查看/立即补回/清空因休息或繁忙错过的未读消息
   /onlyyou help - 显示完整指令列表
-version: 3.2.0
+version: 3.3.0
 author: hidge123
 repo: https://github.com/hidge123/astrbot_plugin_only_you
