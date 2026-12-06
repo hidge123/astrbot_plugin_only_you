@@ -113,16 +113,6 @@
     var payload = collectDirtySections();
     S.dirty = Object.keys(payload).length > 0;
     if (S.app) S.app._renderTopbarIcons();
-    var bar = S.container ? S.container.querySelector("[data-role='settings-savebar']") : null;
-    if (bar) {
-      bar.classList.toggle("is-dirty", S.dirty);
-      var status = bar.querySelector("[data-role='settings-save-status']");
-      if (status) {
-        status.textContent = S.dirty ? "有未保存的修改" : "所有修改已保存";
-        status.className =
-          "settings-save-status" + (S.dirty ? " is-dirty" : " is-saved");
-      }
-    }
     var count = 0;
     Object.keys(payload).forEach(function (key) {
       count += Object.keys(payload[key]).length;
@@ -587,14 +577,6 @@
     html += '<nav class="settings-tabs" aria-label="设置分组">' + tabsHtml() + "</nav>";
     html += '<div class="settings-main">' + sectionHtml() + "</div>";
     html += "</div>";
-    html +=
-      '<div class="settings-savebar" data-role="settings-savebar">' +
-      '<span class="settings-save-status is-saved" data-role="settings-save-status">所有修改已保存</span>' +
-      '<span class="settings-save-note">恢复默认只影响当前运行配置，不会删除角色 / 记忆 / 关系数据。</span>' +
-      '<button class="btn btn-primary btn-sm settings-savebar-btn" type="button" data-action="save-settings">' +
-      icon("save", 13) +
-      "保存修改</button>" +
-      "</div>";
     return html;
   }
 
