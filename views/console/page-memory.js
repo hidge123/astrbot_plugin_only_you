@@ -725,11 +725,13 @@
         : 60;
   }
 
-  /** 关联用户下拉数据源：失败时静默降级（用记忆里的 user_id 充当选项） */
+  /** 关联用户下拉数据源：只取当前角色的关系用户；失败时静默降级。 */
   async function fetchUsers(app) {
     try {
       if (!app || typeof app.apiGet !== "function") return;
-      var data = await app.apiGet("users/list", {});
+      var params = {};
+      if (soulId()) params.soul_id = soulId();
+      var data = await app.apiGet("users/list", params);
       S.users = data && Array.isArray(data.users) ? data.users : [];
     } catch (err) {
       S.users = [];

@@ -87,6 +87,35 @@ class TestFrontendSyntax(unittest.TestCase):
             css = handle.read()
         assert ".settings-savebar" not in css
 
+    def test_relations_platform_options_only_use_current_soul_bindings(self):
+        """用户详情的平台下拉不能列出当前角色未绑定的机器人接口。"""
+        with open(
+            os.path.join(CONSOLE_DIR, "page-relations.js"), "r", encoding="utf-8"
+        ) as handle:
+            source = handle.read()
+        match = re.search(r"function knownPlatformIds\(app\) \{(.*?)\n  \}", source, re.S)
+        assert match, "knownPlatformIds not found"
+        body = match.group(1)
+        assert "currentSoul" in body
+        assert "bound_platforms" in body
+        assert "knownUmos" not in body
+        assert "umoBindings" not in body
+
+    def test_memory_user_filter_is_scoped_to_current_soul(self):
+        """记忆页的用户筛选必须按当前角色请求 users/list，不能拉全局用户。"""
+        with open(
+            os.path.join(CONSOLE_DIR, "page-memory.js"), "r", encoding="utf-8"
+        ) as handle:
+            source = handle.read()
+        match = re.search(
+            r"async function fetchUsers\(app\) \{(.*?)\n  \}", source, re.S
+        )
+        assert match, "fetchUsers not found"
+        body = match.group(1)
+        assert "soulId()" in body
+        assert "soul_id" in body
+        assert 'apiGet("users/list", {})' not in body
+
     def test_index_html_scripts_exist(self):
         index_path = os.path.join(CONSOLE_DIR, "index.html")
         with open(index_path, "r", encoding="utf-8") as handle:
