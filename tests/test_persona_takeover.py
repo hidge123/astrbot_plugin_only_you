@@ -245,3 +245,63 @@ class TestTakeoverOrderingAndContext(PersonaTakeoverTestBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPersonaTakeoverToolReentry(PersonaTakeoverTestBase):
+    """AstrBot conversation history may contain **finished** tool messages.
+
+    ``contains_inflight_tool_context`` must only recognize a tool round that is
+    actually awaiting its next step (tail of the context list).  A historical
+    ``role=tool`` entry must not disable the persona takeover forever — that
+    leaks the AstrBot native persona (an old character card) into every reply.
+    """
+
+    NATIVE = "旧版原生人设：漫不经心的调侃"
+
+    def _req(self, contexts):
+        return FakeRequest(
+            prompt="现在呢",
+            system_prompt="BASE\n\n# Persona Instructions\n\n" + self.NATIVE + "\n",
+            contexts=contexts,
+        )
+
+    async def _apply(self, req):
+        return await self.budget.apply_context_and_memory_budget(
+            event=FakeEvent(message_str="现在呢", umo="webchat:FriendMessage:u1"),
+            req=req,
+            soul=self.soul,
+            user=make_user("u1", "阿一"),
+            run=make_run(),
+            current_slot=make_slot(state=BotState.IDLE),
+        )
+
+    async def test_historical_tool_messages_do_not_skip_persona_takeover(self):
+        budget = self.build(native_prompts=[self.NATIVE])
+        contexts = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]},
+            {"role": "tool", "content": "tool result"},
+            {"role": "assistant", "content": "旧回复"},
+        ]
+        req = self._req(contexts)
+        result = await self._apply(req)
+
+        assert result.get("skipped") != "tool_reentry"
+        assert self.NATIVE not in req.system_prompt
+        assert PERSONA_START in req.system_prompt
+        assert all(item.get("role") != "tool" for item in req.contexts)
+
+    async def test_real_inflight_tool_round_still_keeps_contexts_but_takes_over(self):
+        budget = self.build(native_prompts=[self.NATIVE])
+        contexts = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]},
+            {"role": "tool", "content": "tool result"},
+        ]
+        req = self._req(contexts)
+        result = await self._apply(req)
+
+        assert result.get("skipped") == "tool_reentry"
+        assert req.contexts == contexts
+        assert self.NATIVE not in req.system_prompt
+        assert PERSONA_START in req.system_prompt
