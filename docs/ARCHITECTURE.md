@@ -594,9 +594,12 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 `copy.copy` + 复制 `tools` 容器），只移除本轮不可用的 `onlyyou_*` 工具，**绝不修改全局共享
 ToolSet**，也不触碰 MCP / 内置 / 子 Agent 工具。
 
-**防污染**：`ContextBudgetManager` 在 `req.contexts.clear()` 前检测 `role="tool"` 或
-`tool_calls`，命中即跳过整段上下文接管（`skipped=tool_reentry`），避免框架子步骤重入时
-误清本轮进行中的工具调用上下文。所有工具计数器存在 `event` extras（回合级），失败只降级为
+**防污染**：`ContextBudgetManager` 只在 `req.contexts` **尾部**是本轮进行中的
+`role="tool"` 结果或带 `tool_calls` 的 assistant 消息时跳过上下文接管
+（`skipped=tool_reentry`）；AstrBot 会把**已完成**的工具消息持久化进会话历史，若对整个列表
+判 `role="tool"`，首次工具调用后每轮都会误判，导致 Persona 接管永久失效、原生旧角色卡
+泄漏进回复。角色卡接管固定在该守卫**之前**执行，即使真正的工具子步骤重入也能覆盖 AstrBot
+每轮重建的原生 Persona 段。所有工具计数器存在 `event` extras（回合级），失败只降级为
 一句中文工具结果，绝不向 AgentRunner 抛异常。
 
 ---

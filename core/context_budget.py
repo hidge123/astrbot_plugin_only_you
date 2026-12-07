@@ -90,24 +90,28 @@ def _relative_time_text(timestamp: Any, now: Optional[float] = None) -> str:
 
 
 def contains_inflight_tool_context(contexts: Any) -> bool:
-    """Whether ``req.contexts`` already carries an in-progress tool-call round.
+    """Whether ``req.contexts`` **ends** with an in-progress tool-call round.
 
     AstrBot's agent loop can re-enter the request hook while tool messages are
     still in flight.  ``apply_context_and_memory_budget`` must never clear such a
     context list: that would drop the pending ``tool_calls`` / ``tool`` messages
     and break the current turn's multi-step tool calling.
+
+    Historical completed tool messages earlier in the conversation must NOT
+    trigger this guard.  AstrBot persists them in its conversation history, so
+    checking the whole list would permanently disable persona takeover (and
+    context control) after the first tool call, leaking the AstrBot native
+    persona (often an older character card) into every later reply.
     """
-    if not isinstance(contexts, (list, tuple)):
+    if not isinstance(contexts, (list, tuple)) or not contexts:
         return False
-    for item in contexts:
-        if not isinstance(item, dict):
-            continue
-        role = str(item.get("role") or "").strip().lower()
-        if role == "tool":
-            return True
-        if item.get("tool_calls"):
-            return True
-    return False
+    last = contexts[-1]
+    if not isinstance(last, dict):
+        return False
+    role = str(last.get("role") or "").strip().lower()
+    if role == "tool":
+        return True
+    return role == "assistant" and bool(last.get("tool_calls"))
 
 
 @dataclass
@@ -1516,6 +1520,17 @@ class ContextBudgetManager:
         umo = getattr(event, "unified_msg_origin", "") or "default_umo"
         query_text = getattr(event, "message_str", "") or getattr(req, "prompt", "") or ""
 
+        # =====================================================================
+        # 第零步：角色卡接管 AstrBot 原生 Persona 段（必须先于三态/记忆注入）
+        # =====================================================================
+        # Must run before the tool re-entry guard: AstrBot rebuilds the system
+        # prompt for every step, so a tool round that skips this would expose the
+        # native persona (an older card) to the final answer.
+        try:
+            await self._takeover_persona(req, soul)
+        except Exception as e:  # noqa: BLE001 - never break the LLM request hook
+            logger.warning(f"[OnlyYou] Persona takeover failed: {e}")
+
         # v3.2: defensive re-entry guard — a tool-call round may re-enter this hook
         # with ``role="tool"`` / ``tool_calls`` contexts still in flight.  Clearing
         # them or re-injecting the whole prompt block would corrupt the turn.
@@ -1529,14 +1544,6 @@ class ContextBudgetManager:
                 "injected_chars": 0,
                 "skipped": "tool_reentry",
             }
-
-        # =====================================================================
-        # 第零步：角色卡接管 AstrBot 原生 Persona 段（必须先于三态/记忆注入）
-        # =====================================================================
-        try:
-            await self._takeover_persona(req, soul)
-        except Exception as e:  # noqa: BLE001 - never break the LLM request hook
-            logger.warning(f"[OnlyYou] Persona takeover failed: {e}")
 
         # =====================================================================
         # 第一步：完全清空平台原生历史 (req.contexts.clear())，由插件全权接管上下文！
