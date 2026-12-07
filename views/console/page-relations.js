@@ -326,25 +326,28 @@
   }
 
   /** 已知机器人接口（来自角色绑定 / 历史会话 UMO），用于平台账号输入联想。 */
+  /** 平台候选：只包含**当前角色**已绑定的机器人接口，未绑定平台不进入下拉。 */
   function knownPlatformIds(app) {
+    var state = app && app.state ? app.state : {};
+    var soul = state.currentSoul || null;
+    if (!soul || !safeList(soul.bound_platforms).length) {
+      var currentId = String(state.currentSoulId || "");
+      var souls = safeList(state.souls);
+      for (var i = 0; i < souls.length; i++) {
+        var item = souls[i];
+        if (item && String(item.soul_id || "") === currentId) {
+          soul = item;
+          break;
+        }
+      }
+    }
     var order = [];
     var seen = {};
-    function add(pid) {
+    safeList(soul && soul.bound_platforms).forEach(function (pid) {
       var text = String(pid == null ? "" : pid).trim();
       if (!text || seen[text]) return;
       seen[text] = 1;
       order.push(text);
-    }
-    var state = app && app.state ? app.state : {};
-    safeList(state.souls).forEach(function (soul) {
-      safeList(soul && soul.bound_platforms).forEach(add);
-    });
-    safeList(state.knownUmos).forEach(function (item) {
-      var umo = item && item.umo ? item.umo : item;
-      if (typeof umo === "string" && umo.indexOf(":") > 0) add(umo.split(":")[0]);
-    });
-    Object.keys(state.umoBindings || {}).forEach(function (umo) {
-      if (typeof umo === "string" && umo.indexOf(":") > 0) add(umo.split(":")[0]);
     });
     return order;
   }
