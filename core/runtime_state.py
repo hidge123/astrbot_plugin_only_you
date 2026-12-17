@@ -83,6 +83,9 @@ def default_snapshot() -> dict[str, Any]:
         # v2.12: anti-repetition guard + daily proactive budget.
         "recent_proactive_messages": {},
         "idle_roam_daily_counts": {},
+        # v3.4: per-target proactive rotation bookkeeping (LRU + daily cap).
+        "proactive_target_last_ts": {},
+        "proactive_target_daily_counts": {},
     }
 
 
@@ -193,6 +196,14 @@ def _normalize_timestamp_map(
     return cleaned
 
 
+def _is_day_text(value: Any) -> bool:
+    """Whether ``value`` is a canonical ``YYYY-MM-DD`` date string."""
+    text = str(value or "").strip()
+    if len(text) != 10 or text[4] != "-" or text[7] != "-":
+        return False
+    return text[:4].isdigit() and text[5:7].isdigit() and text[8:].isdigit()
+
+
 def normalize_snapshot(
     snapshot: Any,
     now: Optional[float] = None,
@@ -290,6 +301,49 @@ def normalize_snapshot(
             if date_text and count_value > 0:
                 counts[clean_soul] = {"date": date_text, "count": count_value}
         result["idle_roam_daily_counts"] = counts
+
+    # ---- v3.4: per-target proactive cooldown {soul_id: {target_umo: float}} ----
+    raw_target_ts = snapshot.get("proactive_target_last_ts")
+    if isinstance(raw_target_ts, dict):
+        target_ts: dict[str, dict[str, float]] = {}
+        for soul_id, payload in raw_target_ts.items():
+            clean_soul = _clean_key(soul_id)
+            if not clean_soul or not isinstance(payload, dict):
+                continue
+            cleaned = _normalize_timestamp_map(payload, now_ts)
+            if cleaned:
+                target_ts[clean_soul] = cleaned
+        result["proactive_target_last_ts"] = target_ts
+
+    # ---- v3.4: per-target daily proactive cap ----
+    #      {soul_id: {target_umo: {"date": "YYYY-MM-DD", "count": n}}}
+    raw_target_counts = snapshot.get("proactive_target_daily_counts")
+    if isinstance(raw_target_counts, dict):
+        target_counts: dict[str, dict[str, dict[str, Any]]] = {}
+        for soul_id, payload in raw_target_counts.items():
+            clean_soul = _clean_key(soul_id)
+            if not clean_soul or not isinstance(payload, dict):
+                continue
+            per_target: dict[str, dict[str, Any]] = {}
+            for target_key, entry in payload.items():
+                clean_target = _clean_key(target_key)
+                if not clean_target or not isinstance(entry, dict):
+                    continue
+                date_text = str(entry.get("date") or "").strip()
+                if not _is_day_text(date_text):
+                    continue
+                raw_count = entry.get("count")
+                if isinstance(raw_count, bool):
+                    continue
+                try:
+                    count_value = int(raw_count or 0)
+                except (TypeError, ValueError):
+                    continue
+                if count_value > 0:
+                    per_target[clean_target] = {"date": date_text, "count": count_value}
+            if per_target:
+                target_counts[clean_soul] = per_target
+        result["proactive_target_daily_counts"] = target_counts
 
     # Version is owned by the schema, not by the stored payload.
     result["version"] = RUNTIME_STATE_VERSION

@@ -297,7 +297,7 @@
       esc(S.draftText || "") +
       "</textarea>" +
       '<div class="row-between mt-4"><span class="text-xs muted">' +
-      (S.draftFallback ? "⚠️ 模型不可用，已用兜底文案" : "发布前请确认不含隐私信息") +
+      (S.draftFallback ? "⚠️ 没有合规素材或模型未生成内容，本次已跳过" : "发布前请确认不含隐私信息") +
       "</span>" +
       '<span class="text-xs muted" data-role="qzone-char-count">' +
       esc(chars) +
@@ -700,7 +700,11 @@
             (data.fallback ? "（模型不可用，使用兜底文案）" : "")
         );
       } else {
-        app.toast("本次没有生成出草稿，请稍后重试", true);
+        S.draftFallback = !!(data && data.skipped);
+        app.toast(
+          (data && data.message) || "没有合规素材或模型未生成内容，本次已跳过",
+          true
+        );
       }
     } catch (err) {
       if (S.destroyed) return;

@@ -458,10 +458,10 @@ class BoundedScheduleMutator:
         input_detail = (
             f"来自 [{user.tier.label} {user.display_name}] 的消息（冲击力 Impact={impact}）：{msg_str}"
         )
-        interrupted_by = (
-            str(getattr(user, "display_name", "") or getattr(user, "global_uid", "") or "")
-            .strip()
-        )
+        # v3.4 scene boundaries: only the stable global_uid is recorded (audit
+        # only). Display names / nicknames must never reach BUSY completion text,
+        # public Tier 1 memories or Qzone posts.
+        interrupted_by = str(getattr(user, "global_uid", "") or "").strip()
         return await self._execute_mutation(
             soul=soul,
             run=run,
@@ -505,7 +505,8 @@ class BoundedScheduleMutator:
             return False
 
         input_detail = f"刚刷到超上头高分视频《{video_title}》（多模态评分：{video_score}/100）"
-        interrupted_by = f"刷到高分视频《{video_title}》"[:40]
+        # Watching a video is not a person; never persist a name-like descriptor.
+        interrupted_by = ""
         return await self._execute_mutation(
             soul=soul,
             run=run,
@@ -702,6 +703,12 @@ class BoundedScheduleMutator:
             and (end - split_h) >= MIN_BLOCK_HOURS
         )
 
+        # v3.4: the interrupt actor is stored on the block for audit only.
+        try:
+            block.interrupted_by_uid = str(interrupted_by or "").strip()
+        except Exception:  # pragma: no cover - stub tolerance
+            pass
+
         if can_split:
             # 前半块（已完成部分）保留 BUSY_TASK，护甲回落固定档位 65
             block.end_hour = split_h
@@ -883,6 +890,8 @@ class BoundedScheduleMutator:
         ``busy_settled=True`` / saves the run / stores a Tier 1 memory. A settler
         failure is downgraded to a warning so the timeline mutation still succeeds
         (the lazy ``_settle_finished_busy_blocks`` sweep can settle it later).
+
+        ``interrupted_by`` is the interrupting user's ``global_uid`` (audit only).
         """
         settler = self.busy_settler
         if not callable(settler):

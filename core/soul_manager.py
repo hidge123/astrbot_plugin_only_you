@@ -1361,6 +1361,11 @@ class SoulManager:
             logger.warning(f"[OnlyYou] delete user_relations failed: {exc}")
         await self.db.execute("DELETE FROM umo_soul_bindings WHERE soul_id = ?", (sid,))
         await self.db.execute("DELETE FROM surfing_history WHERE soul_id = ?", (sid,))
+        # v3.4: read-only AI portraits are strictly per-Soul -> cascade.
+        try:
+            await self.db.execute("DELETE FROM portraits WHERE soul_id = ?", (sid,))
+        except Exception as exc:  # noqa: BLE001 - older DBs may not have the table yet
+            logger.warning(f"[OnlyYou] delete portraits failed: {exc}")
         if await self.get_default_soul_id() == sid:
             await self.set_default_soul_id("")
 

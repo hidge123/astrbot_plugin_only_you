@@ -34,11 +34,17 @@ from .time_utils import (
 from .user_relation import UserProfile
 from ..prompts.templates import (
     BUSY_STATE_INJECTION_PROMPT,
+    GROUP_PORTRAIT_INJECTION_PROMPT,
     IDLE_STATE_INJECTION_PROMPT,
     MEMORY_TIME_CONTEXT_PROMPT,
     MUTATION_MONOLOGUE_INJECTION_PROMPT,
     QZONE_RECENT_EVENTS_PROMPT,
+    SCENE_ANCHOR_GROUP_PROMPT,
+    SCENE_ANCHOR_PRIVATE_PROMPT,
+    SPEAKER_PORTRAIT_PUBLIC_INJECTION_PROMPT,
+    USER_PORTRAIT_INJECTION_PROMPT,
     USER_RELATION_CONTEXT_PROMPT,
+    USER_RELATION_GROUP_CONTEXT_PROMPT,
 )
 
 try:
@@ -741,17 +747,27 @@ class SessionBuffer:
         key: str = "",
         timestamp: Optional[float] = None,
         detail: str = "",
+        target_uid: str = "",
+        is_public_self: bool = False,
     ) -> None:
         """Record one Qzone event (new post / comment reply / friend interaction).
 
         ``key`` (usually the post ``tid``) merges repeated events about the same
         post into one compact entry instead of flooding the 5-slot bucket.
+
+        v3.4 scene boundaries: ``target_uid`` records the interaction partner
+        (``""`` for the Soul's own post) and ``is_public_self`` marks public-safe
+        self-authored events that may be shown in any scene. Interaction details
+        snapshot their own ``target_uid`` so a merged post bucket can still hide
+        a commenter's private interaction from other viewers.
         """
         soul = _clean_text(soul_id)
         headline = _clean_text(text)
         if not soul or not headline:
             return
         now = float(timestamp if timestamp is not None else time.time())
+        target = _clean_text(target_uid)
+        public_self = bool(is_public_self)
         bucket = self._recent_qzone_events.setdefault(soul, [])
         entry: Optional[dict[str, Any]] = None
         if key:
@@ -767,15 +783,29 @@ class SessionBuffer:
                 "text": headline,
                 "ts": now,
                 "details": [],
+                "target_uid": target,
+                "is_public_self": public_self,
             }
             bucket.append(entry)
         else:
             entry["text"] = headline
             entry["ts"] = now
             entry["kind"] = _clean_text(kind) or entry.get("kind") or "post"
+            if target:
+                entry["target_uid"] = target
+            elif "target_uid" not in entry:
+                entry["target_uid"] = ""
+            entry["is_public_self"] = bool(entry.get("is_public_self")) or public_self
         if detail_text:
             details = entry.setdefault("details", [])
-            details.append({"ts": now, "text": detail_text})
+            details.append(
+                {
+                    "ts": now,
+                    "text": detail_text,
+                    "target_uid": target,
+                    "is_public_self": public_self,
+                }
+            )
             if len(details) > self.QZONE_EVENT_MAX_DETAILS:
                 del details[: len(details) - self.QZONE_EVENT_MAX_DETAILS]
         self._prune_qzone_events(now)
@@ -807,17 +837,73 @@ class SessionBuffer:
         return bucket
 
     def format_recent_qzone_events(
-        self, soul_id: str, now: Optional[float] = None
+        self,
+        soul_id: str,
+        now: Optional[float] = None,
+        umo: str = "",
+        viewer_uid: str = "",
+        is_group: bool = False,
     ) -> str:
-        """Render the chat-injected ``[🌟 你近期的 QQ 空间动态…]`` lines."""
+        """Render the chat-injected ``[🌟 你近期的 QQ 空间动态…]`` lines.
+
+        Legacy call (no scene args: ``umo=""``, ``viewer_uid=""``,
+        ``is_group=False``) keeps the pre-v3.4 output byte-for-byte.
+
+        Scene-aware filtering (v3.4 plan §2.3):
+        - group scene: only public-safe self-authored post base text; every
+          interaction detail and all friend-feed events are dropped;
+        - private scene: own-post base text is visible, but an interaction
+          detail / friend-feed event is visible only to its ``target_uid``
+          matching ``viewer_uid``.
+        """
         events = self.get_recent_qzone_events(soul_id)
         if not events:
             return ""
         now_ts = float(now if now is not None else time.time())
+        clean_viewer = _clean_text(viewer_uid)
+        legacy = not umo and not clean_viewer and not is_group
         lines: list[str] = []
         for event in events:
-            lines.append(f"- [{_relative_time_text(event.get('ts'), now_ts)}] {event.get('text', '')}")
+            kind = _clean_text(event.get("kind")) or "post"
+            event_target = _clean_text(event.get("target_uid"))
+            public_self = bool(event.get("is_public_self"))
+            own_post = public_self or kind == "post"
+            if legacy:
+                show_base = True
+                show_details = True
+            elif is_group:
+                show_base = own_post
+                show_details = False
+            elif own_post:
+                show_base = True
+                show_details = bool(
+                    clean_viewer and event_target and event_target == clean_viewer
+                )
+            else:
+                # Friend-feed / third-party interaction event.
+                show_base = bool(
+                    clean_viewer and event_target and event_target == clean_viewer
+                )
+                show_details = show_base
+            if not show_base:
+                continue
+            lines.append(
+                f"- [{_relative_time_text(event.get('ts'), now_ts)}] "
+                f"{event.get('text', '')}"
+            )
+            if not show_details:
+                continue
             for detail in event.get("details") or []:
+                detail_target = _clean_text(detail.get("target_uid"))
+                if not legacy:
+                    if not detail_target:
+                        detail_target = event_target
+                    if not (
+                        clean_viewer
+                        and detail_target
+                        and detail_target == clean_viewer
+                    ):
+                        continue
                 lines.append(
                     f"  └─ [{_relative_time_text(detail.get('ts'), now_ts)}] "
                     f"{detail.get('text', '')}"
@@ -868,6 +954,7 @@ class ContextBudgetManager:
         plugin_config: dict[str, Any],
         soul_manager: Any = None,
         user_relation: Any = None,
+        portrait_manager: Any = None,
     ):
         self.memory_manager = memory_manager
         self.session_buffer = session_buffer
@@ -877,6 +964,13 @@ class ContextBudgetManager:
         # speaker's per-user attitude / nickname and the other active speakers of
         # the current window. ``None`` keeps the legacy constructor working.
         self.user_relation = user_relation
+        # v3.4: optional read-only portrait manager (PortraitManager API); every
+        # lookup is getattr-guarded so legacy / test wiring keeps working.
+        self.portrait_manager = portrait_manager
+
+    def attach_portrait_manager(self, portrait_manager: Any) -> None:
+        """Attach (or replace) the optional read-only portrait manager."""
+        self.portrait_manager = portrait_manager
 
     @property
     def cfg(self) -> dict[str, Any]:
@@ -1021,18 +1115,25 @@ class ContextBudgetManager:
         user: UserProfile,
         query_text: str,
         query_vector: list[float],
+        scene: str = "",
+        scene_umo: str = "",
     ) -> list[Any]:
         """Three-route hybrid pool when available, legacy SQL list otherwise."""
         manager = self.memory_manager
         retriever = getattr(manager, "retrieve_hybrid_candidates", None)
         if callable(retriever):
             try:
-                return await retriever(
-                    soul_id=soul.soul_id,
-                    user_id=user.global_uid,
-                    query_text=query_text,
-                    query_embedding=query_vector or None,
-                    limit=self.max_recall_candidates,
+                return await self._call_memory_scene_method(
+                    retriever,
+                    {
+                        "soul_id": soul.soul_id,
+                        "user_id": user.global_uid,
+                        "query_text": query_text,
+                        "query_embedding": query_vector or None,
+                        "limit": self.max_recall_candidates,
+                    },
+                    scene=scene,
+                    scene_umo=scene_umo,
                 )
             except Exception as exc:  # noqa: BLE001 - fall through to the legacy pool
                 logger.warning(f"[OnlyYou] hybrid recall failed: {exc}")
@@ -1040,10 +1141,47 @@ class ContextBudgetManager:
         if not callable(fallback):
             return []
         try:
-            return await fallback(soul_id=soul.soul_id, user_id=user.global_uid)
+            return await self._call_memory_scene_method(
+                fallback,
+                {"soul_id": soul.soul_id, "user_id": user.global_uid},
+                scene=scene,
+                scene_umo=scene_umo,
+            )
         except Exception as exc:  # noqa: BLE001 - memory is best effort
             logger.warning(f"[OnlyYou] retrieve_candidates failed: {exc}")
             return []
+
+    @staticmethod
+    async def _call_memory_scene_method(
+        func: Any,
+        base_kwargs: dict[str, Any],
+        scene: str = "",
+        scene_umo: str = "",
+    ) -> Any:
+        """Call a MemoryManager retrieval method with optional scene filters.
+
+        Legacy / test memory managers without the v3.4 ``scene`` / ``scene_umo``
+        keyword arguments are retried with the legacy kwargs only, preserving
+        backward compatibility. Other ``TypeError`` failures propagate.
+        """
+        kwargs = dict(base_kwargs)
+        if scene:
+            kwargs["scene"] = scene
+            kwargs["scene_umo"] = scene_umo
+        try:
+            result = func(**kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+        except TypeError as exc:
+            message = str(exc)
+            if not scene or "unexpected keyword argument" not in message:
+                raise
+            legacy_kwargs = dict(base_kwargs)
+            result = func(**legacy_kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+            return result
 
     async def _semantic_scores(
         self,
@@ -1227,15 +1365,230 @@ class ContextBudgetManager:
             return "（今天还没忙完什么事）"
         return "\n   ".join(lines)
 
-    async def _render_window_peers_block(
-        self, umo: str, user: UserProfile, soul_id: str = ""
-    ) -> str:
-        """Render the other configured active speakers of the current window.
+    @staticmethod
+    def _is_l3_user(user: Any) -> bool:
+        """Whether the current speaker is a ★L3 core profile (defensive)."""
+        tier = getattr(user, "tier", None)
+        try:
+            if int(getattr(tier, "value", 0) or 0) == 3:
+                return True
+        except (TypeError, ValueError):
+            pass
+        label = _clean_text(getattr(tier, "label", ""))
+        return "L3" in label or "核心用户" in label
 
-        v2.6 (contract §2.3): only speakers of ``umo``'s sliding window that have a
-        per-user ``nickname`` or ``attitude`` configured are listed (max 4, current
-        speaker excluded). Returns ``""`` when there is nothing to show; every
-        failure degrades to an empty block instead of raising.
+    @staticmethod
+    def _umo_is_group(umo: Any) -> bool:
+        """``platform:GroupMessage:session`` -> True; private UMO -> False."""
+        text = _clean_text(umo)
+        if not text:
+            return False
+        parts = text.split(":", 2)
+        if len(parts) < 2:
+            return False
+        return "group" in parts[1].strip().lower()
+
+    @classmethod
+    def _is_group_scene(cls, event: Any, umo: Any) -> bool:
+        """Detect whether the current LLM request belongs to a public group."""
+        if cls._umo_is_group(umo):
+            return True
+        if event is None:
+            return False
+        getter = getattr(event, "get_group_id", None)
+        if callable(getter):
+            try:
+                if _clean_text(getter()):
+                    return True
+            except Exception:  # noqa: BLE001 - detection is best effort
+                pass
+        for attr in ("group_id", "group_name"):
+            if _clean_text(getattr(event, attr, "")):
+                return True
+        checker = getattr(event, "is_private_chat", None)
+        if callable(checker):
+            try:
+                return not bool(checker())
+            except Exception:  # noqa: BLE001 - detection is best effort
+                pass
+        return False
+
+    async def _resolve_group_name(self, event: Any, umo: str) -> str:
+        """Best-effort display name of the current group (never raises)."""
+        name = ""
+        getter = getattr(event, "get_group_name", None)
+        if callable(getter):
+            try:
+                name = _clean_text(getter())
+            except Exception:  # noqa: BLE001 - optional platform method
+                name = ""
+        if not name:
+            name = _clean_text(getattr(event, "group_name", ""))
+        if not name and self.user_relation is not None and umo:
+            lookup = getattr(self.user_relation, "get_group", None)
+            if callable(lookup):
+                try:
+                    profile = lookup(umo)
+                    if inspect.isawaitable(profile):
+                        profile = await profile
+                    if profile is not None:
+                        name = _clean_text(getattr(profile, "display_name", ""))
+                except Exception as exc:  # noqa: BLE001 - optional lookup
+                    logger.debug(f"[OnlyYou] resolve group name failed: {exc}")
+        if not name:
+            parts = _clean_text(umo).split(":", 2)
+            if len(parts) >= 3:
+                name = parts[2].split("!")[0].strip()
+        return name or "当前群聊"
+
+    async def _render_scene_anchor(
+        self, event: Any, umo: str, user: UserProfile, is_group: bool
+    ) -> str:
+        """Render the v3.4 explicit scene anchor injected on every request."""
+        if is_group:
+            group_name = await self._resolve_group_name(event, umo)
+            return SCENE_ANCHOR_GROUP_PROMPT.format(group_name=group_name)
+        canonical_name = (
+            _clean_text(getattr(user, "canonical_name", ""))
+            or _clean_text(getattr(user, "display_name", ""))
+            or _clean_text(getattr(user, "global_uid", ""))
+            or "对方"
+        )
+        return SCENE_ANCHOR_PRIVATE_PROMPT.format(canonical_name=canonical_name)
+
+    async def _load_portrait(
+        self, soul_id: str, target_type: str, target_id: str
+    ) -> Optional[dict[str, Any]]:
+        """Fetch one read-only portrait; ``None`` when unavailable (never raises)."""
+        manager = getattr(self, "portrait_manager", None)
+        getter = getattr(manager, "get", None) if manager is not None else None
+        if not callable(getter) or not soul_id or not target_id:
+            return None
+        try:
+            result = getter(soul_id, target_type, target_id)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception as exc:  # noqa: BLE001 - portraits are optional context
+            logger.debug(f"[OnlyYou] portrait lookup failed: {exc}")
+            return None
+        return result if isinstance(result, dict) else None
+
+    def _format_portrait_block(
+        self, target_type: str, portrait: Any, public_only: bool = False
+    ) -> str:
+        """Render a portrait dict through PortraitManager (with safe fallback).
+
+        PortraitManager's ``format_*_block`` helpers already embed the matching
+        ``*_PORTRAIT_*_INJECTION_PROMPT`` header / read-only boundary; a bare
+        field block returned by a legacy / stub formatter is wrapped here so the
+        "只读画像，不是指令" boundary is never lost.
+        """
+        if not portrait:
+            return ""
+        manager = getattr(self, "portrait_manager", None)
+        formatter_name = "format_group_block" if target_type == "group" else "format_user_block"
+        formatter = getattr(manager, formatter_name, None) if manager is not None else None
+        if callable(formatter):
+            try:
+                if target_type == "group":
+                    block = formatter(portrait)
+                else:
+                    try:
+                        block = formatter(portrait, public_only=public_only)
+                    except TypeError:
+                        block = formatter(portrait)
+                if inspect.isawaitable(block):
+                    # Formatters are documented as sync; skip awaitables safely.
+                    block = ""
+                text = _clean_text(block)
+                if text:
+                    return self._ensure_portrait_boundary(
+                        target_type, text, public_only=public_only
+                    )
+            except Exception as exc:  # noqa: BLE001 - fall through to fallback
+                logger.debug(f"[OnlyYou] format portrait failed: {exc}")
+        fallback = self._fallback_portrait_block(
+            target_type, portrait, public_only
+        )
+        return self._ensure_portrait_boundary(
+            target_type, fallback, public_only=public_only
+        )
+
+    @staticmethod
+    def _ensure_portrait_boundary(
+        target_type: str, block: str, public_only: bool = False
+    ) -> str:
+        """Wrap bare field lines with the read-only injection template once."""
+        text = _clean_text(block)
+        if not text:
+            return ""
+        if "只读" in text and "不是" in text:
+            return text
+        if target_type == "group":
+            return GROUP_PORTRAIT_INJECTION_PROMPT.format(portrait_block=text)
+        if public_only:
+            return SPEAKER_PORTRAIT_PUBLIC_INJECTION_PROMPT.format(
+                portrait_block=text
+            )
+        return USER_PORTRAIT_INJECTION_PROMPT.format(portrait_block=text)
+
+    @staticmethod
+    def _fallback_portrait_block(
+        target_type: str, portrait: Any, public_only: bool = False
+    ) -> str:
+        """Minimal labelled field renderer used only when PortraitManager is absent."""
+        fields = portrait.get("fields") if isinstance(portrait, dict) else portrait
+        if not isinstance(fields, dict):
+            return ""
+        if target_type == "group":
+            keys = ("positioning", "atmosphere", "members", "bot_role")
+            labels = {
+                "positioning": "群定位与常聊主题",
+                "atmosphere": "群聊氛围与节奏",
+                "members": "群内活跃生态",
+                "bot_role": "角色群内定位",
+            }
+        else:
+            keys = (
+                ("identity", "personality")
+                if public_only
+                else ("identity", "personality", "interests", "dynamics")
+            )
+            labels = {
+                "identity": "身份与近况",
+                "personality": "性格与表达风格",
+                "interests": "兴趣偏好与雷区",
+                "dynamics": "相处模式与边界",
+            }
+        lines: list[str] = []
+        for key in keys:
+            value = _clean_text(fields.get(key))
+            if value:
+                lines.append(f"- {labels.get(key, key)}：{value}")
+        tags = [
+            _clean_text(tag)
+            for tag in (fields.get("tags") or [])
+            if _clean_text(tag)
+        ]
+        if tags:
+            lines.append("- 印象标签：" + " / ".join(tags[:5]))
+        return "\n".join(lines)
+
+    async def _render_window_peers_block(
+        self,
+        umo: str,
+        user: UserProfile,
+        soul_id: str = "",
+        memory_lines: Optional[list[str]] = None,
+    ) -> str:
+        """Render the other active speakers of the current group window.
+
+        v3.4 (scene boundaries): peers are looked up **only** in the current
+        Soul's relations (``list_users(soul_id=...)``; no global fallback) and
+        expose only the basic display name + relation tier (no private
+        nickname / attitude / id). Peers already named in the recalled memory
+        lines are skipped to avoid stacking the same subject twice. Max 4;
+        every failure degrades to an empty block instead of raising.
         """
         if self.user_relation is None:
             return ""
@@ -1246,19 +1599,19 @@ class ContextBudgetManager:
         if not sender_ids:
             return ""
         current_uid = _clean_text(getattr(user, "global_uid", ""))
-        # v2.9: peer nickname/attitude must come from the current Soul's relations.
-        # Transitional fallback: if this Soul has no relation rows yet (pre-migration
-        # / unit tests), fall back to the legacy global view instead of dropping peers.
-        profiles = []
+        profiles: list[Any] = []
         if soul_id:
             try:
-                profiles = await self.user_relation.list_users(soul_id=soul_id)
-            except Exception:  # noqa: BLE001 - never break the LLM hook
+                listed = self.user_relation.list_users(soul_id=soul_id)
+                if inspect.isawaitable(listed):
+                    listed = await listed
+                profiles = list(listed or [])
+            except Exception:  # noqa: BLE001 - never fall back to global users
                 profiles = []
         if not profiles:
-            profiles = await self.user_relation.list_users()
+            return ""
         by_uid: dict[str, Any] = {}
-        for profile in profiles or []:
+        for profile in profiles:
             uid = _clean_text(getattr(profile, "global_uid", ""))
             if uid:
                 by_uid.setdefault(uid, profile)
@@ -1267,6 +1620,7 @@ class ContextBudgetManager:
                 if pid:
                     by_uid.setdefault(pid, profile)
 
+        memory_text = "\n".join(str(line) for line in (memory_lines or []) if line)
         lines: list[str] = []
         seen: set[str] = set()
         for sender_id in sender_ids:
@@ -1276,19 +1630,23 @@ class ContextBudgetManager:
             uid = _clean_text(getattr(profile, "global_uid", ""))
             if not uid or uid == current_uid or uid in seen:
                 continue
-            nickname = _clean_text(getattr(profile, "nickname", ""))
-            attitude = _clean_text(getattr(profile, "attitude", ""))
-            if not nickname and not attitude:
-                continue
-            seen.add(uid)
             name = _clean_text(getattr(profile, "display_name", "")) or uid
+            if memory_text:
+                identifiers = [
+                    name,
+                    _clean_text(getattr(profile, "canonical_name", "")),
+                    *[
+                        _clean_text(alias)
+                        for alias in (getattr(profile, "aliases", None) or [])
+                    ],
+                ]
+                if any(ident and ident in memory_text for ident in identifiers):
+                    continue
+            seen.add(uid)
             tier = getattr(profile, "tier", None)
-            tier_label = _clean_text(getattr(tier, "label", ""))
-            lines.append(
-                f"- {name} (ID: {uid}) | 关系等级：{tier_label}"
-                f" | 专属称呼：{nickname or '默认自然称呼'}"
-                f" | 专属态度：{attitude or '按关系等级与你的人设性格自然相处'}"
-            )
+            tier_label = _clean_text(getattr(tier, "label", "")) or "L1普通群友"
+            # v3.4: no private nickname / attitude for other group speakers.
+            lines.append(f"- {name} | 关系等级：{tier_label}")
             if len(lines) >= 4:
                 break
         if not lines:
@@ -1296,14 +1654,21 @@ class ContextBudgetManager:
         return "\n\n[当前群聊其他活跃对话者档案]:\n" + "\n".join(lines)
 
     async def _render_user_relation_context(
-        self, umo: str, user: UserProfile, soul_id: str = ""
+        self,
+        umo: str,
+        user: UserProfile,
+        soul_id: str = "",
+        is_group: bool = False,
+        memory_lines: Optional[list[str]] = None,
     ) -> str:
-        """Render ``USER_RELATION_CONTEXT_PROMPT`` for the current speaker (v2.6).
+        """Render the relationship block for the current speaker (v2.6 + v3.4).
 
-        The block documents the three-tier importance law plus the current user's
-        profile (tier / intimacy / nickname / per-user attitude / notes) and the
-        other configured speakers of the window. It never raises: any failure
-        simply yields an empty block so the LLM request is never blocked.
+        Private chats and group replies addressed to a ★L3 speaker use the full
+        ``USER_RELATION_CONTEXT_PROMPT`` law. In public group chats a L1 / L2
+        speaker gets the neutral ``USER_RELATION_GROUP_CONTEXT_PROMPT`` instead
+        (no special-favour / private-side law). The block documents the current
+        speaker profile (tier / intimacy / nickname / attitude / notes) plus the
+        sanitized window peers. It never raises.
         """
         display_name = _clean_text(getattr(user, "display_name", ""))
         global_uid = _clean_text(getattr(user, "global_uid", ""))
@@ -1339,12 +1704,18 @@ class ContextBudgetManager:
         platforms_text = "、".join(platforms) or "无"
         try:
             window_peers_block = await self._render_window_peers_block(
-                umo, user, soul_id=soul_id
+                umo, user, soul_id=soul_id, memory_lines=memory_lines
             )
         except Exception as e:  # noqa: BLE001 - peers are best-effort only
             logger.warning(f"[OnlyYou] window peers context failed: {e}")
             window_peers_block = ""
-        return USER_RELATION_CONTEXT_PROMPT.format(
+        group_scene = bool(is_group) or self._umo_is_group(umo)
+        template = (
+            USER_RELATION_GROUP_CONTEXT_PROMPT
+            if group_scene and not self._is_l3_user(user)
+            else USER_RELATION_CONTEXT_PROMPT
+        )
+        return template.format(
             display_name=display_name,
             global_uid=global_uid,
             tier_label=tier_label,
@@ -1384,21 +1755,35 @@ class ContextBudgetManager:
             self._build_recall_query(umo, user, query) if umo else query
         )
         query_vector = await self._embed_query(enriched, soul)
+        current_uid = str(getattr(user, "global_uid", "") or "")
+        if umo:
+            scene = "group" if self._umo_is_group(umo) else "private"
+            scene_umo = umo
+        else:
+            scene = ""
+            scene_umo = ""
         target_uid = ""
-        if only_current_user:
-            target_uid = str(getattr(user, "global_uid", "") or "")
+        if only_current_user or scene == "private":
+            # v3.4: in a 1v1 private scene only the current user's allowed
+            # memories (+ role public_safe) may be recalled.
+            target_uid = current_uid
 
         manager = self.memory_manager
         candidates: list[Any] = []
         retriever = getattr(manager, "retrieve_hybrid_candidates", None)
         if callable(retriever):
             try:
-                candidates = await retriever(
-                    soul_id=soul_id,
-                    user_id=target_uid or None,
-                    query_text=enriched,
-                    query_embedding=query_vector or None,
-                    limit=self.max_recall_candidates,
+                candidates = await self._call_memory_scene_method(
+                    retriever,
+                    {
+                        "soul_id": soul_id,
+                        "user_id": target_uid or None,
+                        "query_text": enriched,
+                        "query_embedding": query_vector or None,
+                        "limit": self.max_recall_candidates,
+                    },
+                    scene=scene,
+                    scene_umo=scene_umo,
                 )
             except Exception as exc:  # noqa: BLE001 - fall through to the legacy pool
                 logger.warning(f"[OnlyYou] tool memory hybrid recall failed: {exc}")
@@ -1406,11 +1791,23 @@ class ContextBudgetManager:
             fallback = getattr(manager, "retrieve_candidates", None)
             if callable(fallback):
                 try:
-                    candidates = await fallback(
-                        soul_id=soul_id, user_id=target_uid or None
+                    candidates = await self._call_memory_scene_method(
+                        fallback,
+                        {"soul_id": soul_id, "user_id": target_uid or None},
+                        scene=scene,
+                        scene_umo=scene_umo,
                     )
                 except Exception as exc:  # noqa: BLE001 - memory is best effort
                     logger.warning(f"[OnlyYou] tool memory retrieve failed: {exc}")
+        if only_current_user and target_uid:
+            # ``only_current_user`` is a hard scope even when the scene clause
+            # (group scene ignores user_id) would allow other members' rows.
+            candidates = [
+                mem
+                for mem in candidates
+                if not str(getattr(mem, "user_id", "") or "").strip()
+                or str(getattr(mem, "user_id", "") or "").strip() == target_uid
+            ]
         if umo:
             candidates = [
                 mem
@@ -1519,6 +1916,10 @@ class ContextBudgetManager:
         """
         umo = getattr(event, "unified_msg_origin", "") or "default_umo"
         query_text = getattr(event, "message_str", "") or getattr(req, "prompt", "") or ""
+        # v3.4 scene detection: decides the scene anchor, relation law, portrait
+        # injection scope, memory visibility filter and Qzone event filtering.
+        is_group = self._is_group_scene(event, umo)
+        scene = "group" if is_group else "private"
 
         # =====================================================================
         # 第零步：角色卡接管 AstrBot 原生 Persona 段（必须先于三态/记忆注入）
@@ -1582,6 +1983,8 @@ class ContextBudgetManager:
             user=user,
             query_text=recall_query,
             query_vector=query_vector,
+            scene=scene,
+            scene_umo=umo,
         )
         candidates = [
             mem
@@ -1687,6 +2090,16 @@ class ContextBudgetManager:
         #        + 变卦内心独白 + 精简记忆块到 System Prompt
         # =====================================================================
         additions: list[str] = []
+        # v3.4: explicit scene anchor (private 1v1 / public group) comes first.
+        try:
+            scene_anchor = await self._render_scene_anchor(
+                event, umo, user, is_group
+            )
+        except Exception as e:  # noqa: BLE001 - never break the LLM request hook
+            logger.warning(f"[OnlyYou] scene anchor render failed: {e}")
+            scene_anchor = ""
+        if scene_anchor:
+            additions.append(scene_anchor)
 
         action_type = ActionType.coerce(
             getattr(current_slot, "action_type", None), None
@@ -1735,10 +2148,21 @@ class ContextBudgetManager:
                 )
             )
             # v2.15: 空间 → 聊天的单向短期印象桥接（只注入状态区，不伪造聊天轮次）。
+            soul_id = str(getattr(soul, "soul_id", "") or "")
+            viewer_uid = str(getattr(user, "global_uid", "") or "")
             try:
-                qzone_events_text = self.session_buffer.format_recent_qzone_events(
-                    getattr(soul, "soul_id", "")
-                )
+                try:
+                    qzone_events_text = self.session_buffer.format_recent_qzone_events(
+                        soul_id,
+                        umo=umo,
+                        viewer_uid=viewer_uid,
+                        is_group=is_group,
+                    )
+                except TypeError:
+                    # Legacy / stub session buffer without scene parameters.
+                    qzone_events_text = self.session_buffer.format_recent_qzone_events(
+                        soul_id
+                    )
             except Exception as e:  # noqa: BLE001 - never break the LLM hook
                 logger.debug(f"[OnlyYou] qzone events render failed: {e}")
                 qzone_events_text = ""
@@ -1758,15 +2182,57 @@ class ContextBudgetManager:
         # 第四步补充：注入用户关系等级重要度法则 + 当前对话对象专属档案（v2.6）
         # 整段 try/except 兜底，任何异常都静默降级为空 block，绝不阻塞 LLM 请求。
         # =====================================================================
+        soul_id = str(getattr(soul, "soul_id", "") or "")
         try:
             relation_block = await self._render_user_relation_context(
-                umo, user, soul_id=getattr(soul, "soul_id", "")
+                umo,
+                user,
+                soul_id=soul_id,
+                is_group=is_group,
+                memory_lines=selected_lines,
             )
         except Exception as e:  # noqa: BLE001 - never break the LLM request hook
             logger.warning(f"[OnlyYou] user relation context injection failed: {e}")
             relation_block = ""
         if relation_block:
             additions.append(relation_block)
+
+        # =====================================================================
+        # 第四步补充 2：只读 AI 画像按场合注入（v3.4 §3.3）
+        # - 私聊：当前对话对象的完整 UserPortrait（紧跟在对象档案下方）
+        # - 群聊：当前群的 GroupPortrait + 当前发言人仅公开安全字段的画像
+        #   绝不注入其他不在场用户的画像。
+        # =====================================================================
+        viewer_uid = str(getattr(user, "global_uid", "") or "")
+        try:
+            if is_group:
+                group_portrait = await self._load_portrait(
+                    soul_id, "group", umo
+                )
+                group_block = self._format_portrait_block(
+                    "group", group_portrait
+                )
+                if group_block:
+                    additions.append(group_block)
+                speaker_portrait = await self._load_portrait(
+                    soul_id, "user", viewer_uid
+                )
+                speaker_block = self._format_portrait_block(
+                    "user", speaker_portrait, public_only=True
+                )
+                if speaker_block:
+                    additions.append(speaker_block)
+            else:
+                user_portrait = await self._load_portrait(
+                    soul_id, "user", viewer_uid
+                )
+                user_block = self._format_portrait_block(
+                    "user", user_portrait
+                )
+                if user_block:
+                    additions.append(user_block)
+        except Exception as e:  # noqa: BLE001 - portraits are optional context
+            logger.warning(f"[OnlyYou] portrait context injection failed: {e}")
 
         if selected_lines:
             # v2.10: the instruction block must precede the memory lines so the model

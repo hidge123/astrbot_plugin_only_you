@@ -365,6 +365,7 @@ class TestUsersListGroupScope(TwoSoulTestBase):
             "bound_soul_id",
             "bound_soul_name",
             "proactive_enabled",
+            "portrait",
             "window_count",
             "unread_count",
             "last_active_at",

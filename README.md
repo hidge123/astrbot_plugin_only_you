@@ -157,7 +157,7 @@
 ### ⑳ 身份归一与主动对话重设计（v2.12）
 - **身份归一**：`users.aliases_json` 记录曾用名 / 多端昵称；`canonical_name` 优先角色专属称呼 → 主显示名 → `global_uid`。主显示名只在首次创建身份时写入（优先账号昵称而非群名片），之后群名片 / 绑定账号昵称只进 `aliases`，关系页名称不会随群聊或账号切换闪变；只有关系页显式改名才更新。滑窗、记忆提炼与关系上下文统一使用规范称呼，并在 Prompt 注入「所有名称均指代同一人」说明；修改 `platform_ids` 或合并用户时，旧账号 / 曾用名下的孤儿记忆自动归并到主身份；启动时还会把历史 `memories.user_id` 里的裸平台 uid 一次性折入规范 `global_uid`（歧义行保持原样）。
 - **好感曲线**：`on_any_message` 只解析身份（`resolve_user` 默认不加分）；只有 `on_llm_response_hook` 真正生成回复后才 `record_effective_interaction`——180s 冷却、普通群聊 +0.4 / 直接或私聊 +0.6、好感 ≥ 60 减速、每日 +5.0 封顶；L1→◆L2 必须同时满足互动次数与好感度（默认 40 / 30，均可配）。
-- **主动对话节奏**：`IDLE_ROAM` 冷却默认 120 分钟、触发概率 35%、每日上限 3 条；话题模式 70% 走全新 `PERSONA_TOPIC`（6 个灵感切面：当下行动 / 兴趣癖好 / 居所氛围 / 主业吐槽 / 好奇提问 / 世界观日常），30% 走 `MEMORY_MUSE`（只抽 1 条、72h 内聊过跳过；抽不到就无缝切人设话题，**绝不再回退全量记忆列表硬抽**）；最近 5 条主动消息写入运行态并作为负面约束注入 Prompt，禁止重复话题与相同句首 / 句尾用字。
+- **主动对话节奏**：`IDLE_ROAM` 冷却默认 120 分钟、触发概率 35%、每日上限 3 条；话题模式 70% 走全新 `PERSONA_TOPIC`（6 个灵感切面：当下行动 / 兴趣癖好 / 居所氛围 / 主业吐槽 / 好奇提问 / 世界观日常），30% 走 `MEMORY_MUSE`（仅按已选目标场合的可见记忆抽样、72h 内聊过跳过；无合格目标或无合规记忆时**只记 warning 并跳过，不再回退最近 ★L3 / 人设话题 / 全量记忆列表**）；目标在私聊 ◆L2・★L3 与活跃群聊之间按单目标冷却（默认 180 分钟）、单目标日上限（默认 2）与 LRU 轮换；最近 5 条主动消息写入运行态并作为负面约束注入 Prompt，禁止重复话题与相同句首 / 句尾用字。
 
 ### ㉑ 赛博冲浪深度升级：千人千面推荐 · 立体看片 · 双向看片（v3.2.0）
 
@@ -167,7 +167,7 @@
 - **两阶段拟人看片**：① 按角色卡 `surfing_preferences / hobbies / likes` 加分、命中 `dislikes`（雷点）直接划走，不浪费 Vision Token；② 补全 B 站官方 `videoshot` 剧情多帧雪碧图 + 高能弹幕抽样（8~12 条，按时间分布与频次）+ 热评，把 **封面 + 剧情拼图 + 弹幕 + 热评 + 播放点赞** 一起喂给 Vision 模型，Prompt 强制评分拉开区分度（`<65` 无感 / `65~79` 日常 / `80~87` 值得分享 / `>=88` 神作）。无官方雪碧图且已解析 `raw_stream_url` 时，可选 FFmpeg 抽 9 帧拼 3×3 九宫格兜底，看片结束自动清理临时图。
 - **三级评分记忆分流**（`surf_memory_min_score` 默认 65 / `surf_share_min_score` 默认 80 / `surf_mutation_min_score` 默认 88）：低分只写 `surfing_history` 做去重与 Pages 记录（不污染 T1）；日常消遣写 T1 `importance=3`；高分好片写 T1 `importance=5`（附画面梗点）+ 进入分享门闸 + 「刷片上头」加钟。
 - **聊天双向看片**：用户发来 B 站 / 抖音链接、`b23.tv` / `v.douyin.com` 短链、裸 `BV` 番号或小程序卡片时，`on_llm_request` 在确认本轮要回复后自动点开看片，并在 System Prompt 注入一条「刚看过」的看片记忆（标题 / 作者 / 画面笔记 / 弹幕 / 热评 / 第一人称感受）；本角色已看过的视频直接复用历史观后感，**0 延迟秒回**。该回合会自动关闭平台流式输出并清理部分模型先输出的「思考 / 计划」前缀，避免把内部推理发给用户。开关：`parse_user_shared_links`（默认开）。
-- **多形态分享**：`send_raw_video`（默认开）→ 时长 ≤180s 且解析出无水印直链时先发 `Video`，失败自动回退封面图；`share_attach_cover`（默认开）→ 封面 `Image` + 文案图文卡片（平台不支持混排时自动拆图 + 文）；任何媒体异常都平滑回退纯文本，分享绝不丢失。`surf_share_allow_groups`（默认关）开启后，找不到 ★L3 私聊时可按「群聊近期话题与视频标签交集」分享到已开启主动回复的活跃群聊。
+- **多形态分享**：`send_raw_video`（默认开）→ 时长 ≤180s 且解析出无水印直链时先发 `Video`，失败自动回退封面图；`share_attach_cover`（默认开）→ 封面 `Image` + 文案图文卡片（平台不支持混排时自动拆图 + 文）；任何媒体异常都平滑回退纯文本，分享绝不丢失。`surf_share_allow_groups`（默认关）开启后，已开启主动回复的活跃群聊与私聊目标一起按 LRU / 话题交集参与分享轮换，不再固定优先 ★L3；无合格目标时记 warning 跳过。
 - **Pages 冲浪页**：视频卡片展示高能弹幕摘要，分享弹窗展示画面笔记 / 完整弹幕 / 网友热评，并支持选择发送方式（跟随后台设置 / 封面图文 + 链接 / 尝试直发视频 / 仅纯文本）。
 - **存储**：`surfing_history` 幂等新增 `snapshots_json` / `danmaku_json` / `matched_preference` / `play_count` / `like_count` / `duration_sec`（旧库自动 `ALTER TABLE` 补齐，旧记录零影响）。
 
@@ -274,6 +274,7 @@ OnlyYou/
 │   ├── runtime_state.py         # v2.8 运行态持久化（去重 / 冷却 / ★L3 目标 → plugin_settings）
 │   ├── user_relation.py         # 三级用户关系 + 单用户态度 + 曾用名/规范称呼 + 好感曲线 + 群聊档案
 │   ├── memory_manager.py        # RAG 分级记忆：四类 memory_type + 语义去重 / Supersede + 混合召回 + 强化门闸 + Forgetting GC
+│   ├── portrait_manager.py      # v3.4 按角色隔离的只读 AI 用户/群聊画像（异步提炼 / 合并 / 级联清理）
 │   ├── context_budget.py        # 上下文滑窗 + 混合召回 / Rerank / 相关性门闸 + 身份归一注入 + Persona 接管
 │   ├── agent_tools.py           # Agent 函数工具集（5 个 @filter.llm_tool + 按回合裁剪 ToolSet + 频控 / 留痕）
 │   ├── provider_factory.py      # AstrBot Provider 封装（复用/自建、TTS、Embedding、Rerank）
@@ -301,7 +302,7 @@ OnlyYou/
 
 | 文档路径 | 文档名称 | 核心内容概述 |
 | :--- | :--- | :--- |
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | **技术架构设计 (v3.3)** | 三态门禁 × 四类行动卡、24h 动态时间轴与作息曲线、输入驱动的受限微调、**RAG 分级记忆（四类 memory_type / 语义去重 / Supersede / 混合召回 / 最低相关性门闸）**、身份归一（曾用名 / 规范称呼）、好感曲线、主动对话节奏（概率 / 每日上限 / 人设话题 / 反反复读）、上下文预算、**Persona 接管**、Soul JSON 唯一真源与 revision 裁决、多角色模型（含 Embedding / Rerank）与 `selected_provider`、读空气概率/预算门闸、冲浪分享门禁、运行态持久化、配置分层、36 条 Web API 与控制台结构。 |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | **技术架构设计 (v3.3 + v3.4 场景边界)** | 三态门禁 × 四类行动卡、24h 动态时间轴与作息曲线、输入驱动的受限微调、**RAG 分级记忆（四类 memory_type / 语义去重 / Supersede / 混合召回 / 最低相关性门闸 / 受众可见性）**、身份归一（曾用名 / 规范称呼）、好感曲线、主动对话节奏（Route-then-Write 目标轮换 / 概率 / 每日上限 / 反反复读）、场合锚点与群聊中性关系法则、只读 AI 用户/群聊画像、上下文预算、**Persona 接管**、Soul JSON 唯一真源与 revision 裁决、多角色模型（含 Embedding / Rerank）与 `selected_provider`、读空气概率/预算门闸、冲浪分享门禁、运行态持久化、配置分层、36 条 Web API 与控制台结构。 |
 | **[docs/UPGRADE.md](docs/UPGRADE.md)** | **生产升级与迁移指南 (v3.3)** | 自动迁移清单与幂等 flag → 备份 → 部署 / 热重载 → 日志与数据校验 → Pages / 功能抽检 → 回滚；含**解绑 / 清空类操作的「清理 vs 保留」语义表**、重启语义、v2.8.2~v2.11 版本迁移条目与 FAQ。 |
 | **AGENTS.md（本地工程手册，GitHub 不可见）** | **开发、部署与联调规范** | 目录与模块职责、敏感信息安全规范、**AstrBot v4 底层机制与避坑指南**（`selected_provider`、Persona 段替换、`on_decorating_result`、`plugin_settings`、Provider 实例化）、**24h 时间轴不变量与繁忙结算契约**、Docker 部署、SSH 隧道 + OpenAPI 真机联调流程。⚠️ **该文件已在 `.gitignore` 中忽略，仅本地工程维护使用，GitHub 仓库不可见（因此本表不提供 Markdown 链接）**；GitHub 可见文档为 `README.md` + `docs/ARCHITECTURE.md` / `docs/UPGRADE.md`。 |
 

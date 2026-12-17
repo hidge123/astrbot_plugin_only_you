@@ -478,8 +478,16 @@ class TestRestartProactiveDedupe(DatabaseAsyncTestCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.config = make_plugin_config()
-        # proactive-action cooldown must not interfere with the muse assertions
-        self.config["roguelite_schedule_config"]["idle_roam_cooldown_minutes"] = 0
+        # proactive-action / per-target cooldowns must not interfere with the
+        # restart dedupe assertions (v3.4 adds per-target rotation gates).
+        self.config["roguelite_schedule_config"].update(
+            {
+                "idle_roam_cooldown_minutes": 0,
+                "proactive_target_cooldown_minutes": 0,
+                "proactive_target_daily_max": 0,
+                "idle_roam_persona_topic_ratio": 100,
+            }
+        )
 
     async def _new_plugin(self, hub=None, bridge=None, methods=None):
         plugin, _api = await build_fake_plugin(self.db, self.tmpdir, self.config)

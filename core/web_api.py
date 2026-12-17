@@ -1,6 +1,7 @@
 """Backend Web API routes (`context.register_web_api`) for OnlyYou Plugin Pages (`views/console`)."""
 
 import inspect
+import json
 import random
 import re
 import time
@@ -1053,6 +1054,142 @@ class OnlyYouWebAPI:
             "sessions": await self._session_entries(soul),
         }
 
+    # ------------------------------------------------------------------
+    # Read-only AI portraits (scene/portrait contract §5)
+    # ------------------------------------------------------------------
+    def _portrait_manager(self) -> Any:
+        """Resolve the optional :class:`PortraitManager` defensively.
+
+        Older plugin instances / tests may not wire one; every caller degrades to
+        "no portraits" instead of raising.
+        """
+        manager = getattr(self.plugin, "portrait_manager", None)
+        if manager is None:
+            manager = getattr(self.plugin, "portraits", None)
+        return manager
+
+    @staticmethod
+    def _portrait_payload(portrait: Any) -> Optional[dict[str, Any]]:
+        """Project one stored portrait to the frozen read-only UI shape.
+
+        Only ``fields`` / ``updated_at`` / ``revision`` / ``sample_count`` are
+        exposed; no write metadata or soul/owner ids leak into the payload.
+        """
+        if portrait is None:
+            return None
+        if isinstance(portrait, str):
+            try:
+                portrait = json.loads(portrait)
+            except (TypeError, ValueError):
+                return None
+        if not isinstance(portrait, dict):
+            to_dict = getattr(portrait, "to_dict", None)
+            if not callable(to_dict):
+                return None
+            try:
+                portrait = to_dict()
+            except Exception:  # noqa: BLE001 - defensive projection
+                return None
+            if not isinstance(portrait, dict):
+                return None
+        raw_fields = portrait.get("fields")
+        if isinstance(raw_fields, str):
+            try:
+                raw_fields = json.loads(raw_fields)
+            except (TypeError, ValueError):
+                raw_fields = {}
+        fields: dict[str, Any] = {}
+        tags: list[str] = []
+        if isinstance(raw_fields, dict):
+            for key, value in raw_fields.items():
+                if key == "tags":
+                    continue
+                fields[str(key)] = "" if value is None else str(value)
+            tags_raw = raw_fields.get("tags")
+            if isinstance(tags_raw, (list, tuple)):
+                for item in tags_raw:
+                    text = str(item or "").strip()
+                    if text:
+                        tags.append(text)
+        fields["tags"] = tags
+
+        def _int(value: Any) -> int:
+            try:
+                return max(0, int(value or 0))
+            except (TypeError, ValueError):
+                return 0
+
+        return {
+            "fields": fields,
+            "updated_at": _int(portrait.get("updated_at")),
+            "revision": _int(portrait.get("revision")),
+            "sample_count": _int(portrait.get("sample_count")),
+        }
+
+    async def _portrait_index(
+        self, soul_id: str = ""
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        """``{(target_type, target_id): portrait}`` for one Soul (empty on failure)."""
+        scope = (soul_id or "").strip()
+        if not scope:
+            return {}
+        manager = self._portrait_manager()
+        lister = getattr(manager, "list_for_soul", None) if manager is not None else None
+        if not callable(lister):
+            return {}
+        try:
+            value = lister(scope)
+            if inspect.isawaitable(value):
+                value = await value
+        except Exception as exc:
+            logger.warning(f"[OnlyYou] portrait list_for_soul({scope}) failed: {exc}")
+            return {}
+        if isinstance(value, dict):
+            entries = list(value.items())
+        elif isinstance(value, (list, tuple)):
+            entries = [(None, item) for item in value]
+        else:
+            return {}
+        index: dict[tuple[str, str], dict[str, Any]] = {}
+        for key, portrait in entries:
+            target_type = ""
+            target_id = ""
+            if isinstance(key, (tuple, list)) and len(key) >= 2:
+                target_type = str(key[0] or "").strip()
+                target_id = str(key[1] or "").strip()
+            if isinstance(portrait, dict):
+                target_type = target_type or str(portrait.get("target_type") or "").strip()
+                target_id = target_id or str(portrait.get("target_id") or "").strip()
+            payload = self._portrait_payload(portrait)
+            if payload is None or not target_type or not target_id:
+                continue
+            index[(target_type, target_id)] = payload
+        return index
+
+    @staticmethod
+    def _users_with_portraits(
+        users: list[Any],
+        index: dict[tuple[str, str], dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Serialize users and attach the Soul-scoped read-only portrait."""
+        items: list[dict[str, Any]] = []
+        for user in users:
+            to_dict = getattr(user, "to_dict", None)
+            if callable(to_dict):
+                data = to_dict()
+            elif isinstance(user, dict):
+                data = dict(user)
+            else:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            uid = str(
+                data.get("global_uid") or getattr(user, "global_uid", "") or ""
+            ).strip()
+            data["portrait"] = index.get(("user", uid)) if uid else None
+            items.append(data)
+        return items
+
     async def _group_items(self, soul: Any = None) -> list[dict[str, Any]]:
         """Frozen ``GroupItem`` list for ``users/list`` (contract §6.2 / §6.3).
 
@@ -1119,6 +1256,10 @@ class OnlyYouWebAPI:
                 }
             )
         items.sort(key=lambda item: (-int(item["last_active_at"] or 0), item["umo"]))
+        # Contract §5: every group item carries its Soul-scoped read-only portrait.
+        portrait_index = await self._portrait_index(wanted_soul)
+        for item in items:
+            item["portrait"] = portrait_index.get(("group", str(item.get("umo") or "")))
         return items
 
     @staticmethod
@@ -1234,9 +1375,10 @@ class OnlyYouWebAPI:
         all_users = (
             users if tier_filter is None else await self._list_users_safe(None, scope)
         )
+        portrait_index = await self._portrait_index(scope)
         payload: dict[str, Any] = {
             "soul_id": scope,
-            "users": [user.to_dict() for user in users],
+            "users": self._users_with_portraits(users, portrait_index),
             "counts": self._counts_from_users(list(all_users)),
         }
         if with_groups:
@@ -2464,6 +2606,26 @@ class OnlyYouWebAPI:
                 f"已清空群聊 {umo} 的内存滑窗与未读"
                 f"（{cleared['messages']} 条消息）"
             )
+        elif action == "clear_group_portrait":
+            # Contract §5: portraits are strictly Soul-scoped and read-only except clear.
+            if not soul_id:
+                return err_response("清除群聊画像需要指定角色 soul_id")
+            manager = self._portrait_manager()
+            deleter = getattr(manager, "delete", None) if manager is not None else None
+            if not callable(deleter):
+                return err_response("PortraitManager 未初始化")
+            try:
+                deleted = deleter(soul_id, "group", umo)
+                if inspect.isawaitable(deleted):
+                    deleted = await deleted
+            except Exception as exc:
+                logger.warning(f"[OnlyYou] clear_group_portrait failed: {exc}")
+                return err_response(f"清除群聊画像失败: {exc}")
+            message = (
+                f"已清除群聊 {umo} 的 AI 印象画像"
+                if deleted
+                else f"群聊 {umo} 暂无 AI 印象画像可清除"
+            )
         else:  # delete_group
             deleter = getattr(manager, "delete_group", None)
             if not callable(deleter):
@@ -2490,8 +2652,40 @@ class OnlyYouWebAPI:
             action = str(body.get("action") or "update").strip().lower()
 
             # v2.8 group profile actions (contract §6.2).
-            if action in ("update_group", "clear_group_memory", "delete_group"):
+            if action in (
+                "update_group",
+                "clear_group_memory",
+                "clear_group_portrait",
+                "delete_group",
+            ):
                 return await self._handle_group_action(action, body)
+
+            if action == "clear_user_portrait":
+                # Contract §5: read-only portrait, only explicit clear is accepted.
+                soul_id = str(body.get("soul_id") or "").strip()
+                uid = str(body.get("global_uid") or "").strip()
+                if not soul_id:
+                    return err_response("清除用户画像需要指定角色 soul_id")
+                if not uid:
+                    return err_response("用户账号 ID (global_uid) 不能为空")
+                manager = self._portrait_manager()
+                deleter = getattr(manager, "delete", None) if manager is not None else None
+                if not callable(deleter):
+                    return err_response("PortraitManager 未初始化")
+                try:
+                    deleted = deleter(soul_id, "user", uid)
+                    if inspect.isawaitable(deleted):
+                        deleted = await deleted
+                except Exception as exc:
+                    logger.warning(f"[OnlyYou] clear_user_portrait failed: {exc}")
+                    return err_response(f"清除用户画像失败: {exc}")
+                payload = await self._scoped_user_payload(soul_id)
+                message = (
+                    f"已清除用户 {uid} 的 AI 印象画像"
+                    if deleted
+                    else f"用户 {uid} 暂无 AI 印象画像可清除"
+                )
+                return ok_response(payload, message=message)
 
             if action == "normalize_identity":
                 # v2.8.4: one-click repair of legacy bare platform ids (旧数据只有
@@ -2514,10 +2708,11 @@ class OnlyYouWebAPI:
                 except ValueError as exc:
                     return err_response(str(exc))
                 users = await self._list_users_safe(None, soul_id)
+                portrait_index = await self._portrait_index(soul_id)
                 return ok_response(
                     {
                         "user": user.to_dict() if user is not None else {},
-                        "users": [u.to_dict() for u in users],
+                        "users": self._users_with_portraits(users, portrait_index),
                         "soul_id": soul_id,
                     },
                     message=f"已补全用户 {uid} 的平台账号标识",
@@ -2567,7 +2762,7 @@ class OnlyYouWebAPI:
                     )
                 else:
                     users = await self._list_users_safe()
-                    payload = {"users": [user.to_dict() for user in users]}
+                    payload = {"users": self._users_with_portraits(users, {})}
                 payload["merged_user"] = merged.to_dict()
                 return ok_response(
                     payload,
@@ -2614,7 +2809,7 @@ class OnlyYouWebAPI:
                 # Legacy v2.8 shape: {users} only.
                 users = await self._list_users_safe()
                 return ok_response(
-                    {"users": [user.to_dict() for user in users]},
+                    {"users": self._users_with_portraits(users, {})},
                     message=f"已删除用户 {uid}",
                 )
 
@@ -2691,9 +2886,10 @@ class OnlyYouWebAPI:
             except ValueError as exc:
                 return err_response(str(exc))
             users = await self._list_users_safe(None, soul_id)
+            portrait_index = await self._portrait_index(soul_id)
             payload: dict[str, Any] = {
                 "user": updated.to_dict(),
-                "users": [user.to_dict() for user in users],
+                "users": self._users_with_portraits(users, portrait_index),
             }
             if soul_id:
                 payload["soul_id"] = soul_id
@@ -3391,7 +3587,10 @@ class OnlyYouWebAPI:
                 )
                 return ok_response(
                     draft,
-                    message=f"已拟好一条{ draft.get('source_label') or '说说' }草稿",
+                    message=(
+                        str(draft.get("message") or "").strip()
+                        or f"已拟好一条{ draft.get('source_label') or '说说' }草稿"
+                    ),
                 )
 
             if action == "publish":
@@ -4311,4 +4510,3 @@ class OnlyYouWebAPI:
         except Exception as e:
             logger.warning(f"[OnlyYou] api_sessions_clear_memory error: {e}")
             return err_response(f"清空会话内存失败: {e}")
-

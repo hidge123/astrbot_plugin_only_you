@@ -466,37 +466,46 @@ class TestUserRelationPromptInjection(UserRelationInjectionTestBase):
             display_name="阿二",
             nickname="小二",
             attitude="嘴上嫌弃但每次都帮他兜底",
+            soul_id="soul_a",
         )
-        plain_peer = await self.relation.get_or_create_user("user-3", "路人丙")
+        plain_peer = await self.relation.get_or_create_user(
+            "user-3", "路人丙", soul_id="soul_a"
+        )
         self.session_buffer.record_user_message("umo-1", peer, "群里的闲聊")
         self.session_buffer.record_user_message("umo-1", plain_peer, "我也说一句")
 
         req = await self.apply()
         sp = req.system_prompt
         assert "[当前群聊其他活跃对话者档案]" in sp
-        assert (
-            "- 阿二 (ID: user-2) | 关系等级：L1普通群友"
-            " | 专属称呼：小二"
-            " | 专属态度：嘴上嫌弃但每次都帮他兜底"
-        ) in sp
+        # v3.4: group peers only expose display name + relation tier; private
+        # nickname / attitude must never leak into the peer block.
+        assert "- 阿二 | 关系等级：L1普通群友" in sp
+        assert "- 路人丙 | 关系等级：L1普通群友" in sp
+        assert "小二" not in sp
+        assert "嘴上嫌弃但每次都帮他兜底" not in sp
         # The current speaker must not be duplicated as a peer.
-        assert sp.count(" | 专属称呼：") == 1
-        # A speaker without nickname / attitude is not a "configured" peer.
-        assert "user-3" not in sp
+        assert "- 阿一 | 关系等级" not in sp
+        assert "专属称呼：一一" in sp
 
     async def test_window_peers_are_capped_at_four(self):
         for index in range(5):
             uid = "peer-%d" % index
             peer = await self.relation.update_user_details(
-                uid, display_name="群友%d" % index, nickname="昵称%d" % index
+                uid,
+                display_name="群友%d" % index,
+                nickname="昵称%d" % index,
+                soul_id="soul_a",
             )
             self.session_buffer.record_user_message("umo-1", peer, "消息%d" % index)
 
         req = await self.apply()
         sp = req.system_prompt
         assert "[当前群聊其他活跃对话者档案]" in sp
-        assert sp.count(" | 专属称呼：") == 4
-        assert sp.count("(ID: peer-") == 4
+        # Newest-first window order keeps the latest four peers only.
+        assert sp.count(" | 关系等级：") >= 4
+        assert sp.count("- 群友") == 4
+        assert "群友0" not in sp
+        assert "昵称0" not in sp
 
     async def test_window_sender_ids_returns_distinct_user_ids_newest_first(self):
         first = await self.relation.update_user_details("sender-a", display_name="A")

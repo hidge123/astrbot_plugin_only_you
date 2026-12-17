@@ -419,6 +419,64 @@ class TestSendStickerTool(AgentToolTestBase):
 # 4. onlyyou_recall_memory / onlyyou_save_memory
 # =============================================================================
 class TestMemoryTools(AgentToolTestBase):
+    async def test_save_in_group_writes_group_visibility_and_source(self):
+        event = _Event(umo="webchat:GroupMessage:g1")
+        await self.prepare(
+            event,
+            _slot(self.mods.state_machine.ActionType.IDLE_ROAM),
+            user=_User(tier=2, uid="u_group"),
+        )
+        await self.toolkit.save_memory(
+            event, "群里约定周六一起开黑", "episode", "开黑", 6
+        )
+        row = await self.db.fetchone(
+            "SELECT visibility, source_umo, user_id FROM memories WHERE soul_id = ?",
+            (self.soul.soul_id,),
+        )
+        assert row["visibility"] == "group"
+        assert row["source_umo"] == "webchat:GroupMessage:g1"
+        assert row["user_id"] == "u_group"
+
+    async def test_recall_in_group_excludes_private_memory(self):
+        event = _Event(umo="webchat:GroupMessage:g1")
+        await self.prepare(
+            event,
+            _slot(self.mods.state_machine.ActionType.IDLE_ROAM),
+            user=_User(tier=3, uid="u_group"),
+        )
+        await self.plugin.memory_manager.add_memory(
+            soul_id=self.soul.soul_id,
+            content="我的私聊专属秘密",
+            keywords="秘密",
+            importance=6,
+            memory_tier=2,
+            user_id="u_group",
+            visibility="private",
+            source_umo="webchat:FriendMessage:u_group",
+        )
+        await self.plugin.memory_manager.add_memory(
+            soul_id=self.soul.soul_id,
+            content="群里聊到的周末聚会",
+            keywords="周末,聚会",
+            importance=6,
+            memory_tier=2,
+            user_id="u_group",
+            visibility="group",
+            source_umo="webchat:GroupMessage:g1",
+        )
+        await self.plugin.memory_manager.add_memory(
+            soul_id=self.soul.soul_id,
+            content="角色自己的公开日常",
+            keywords="日常",
+            importance=6,
+            memory_tier=2,
+            visibility="public_safe",
+        )
+        recalled = await self.toolkit.recall_memory(event, "周末 秘密 日常")
+        assert "周末聚会" in recalled
+        assert "公开日常" in recalled
+        assert "私聊专属秘密" not in recalled
+
     async def test_save_forces_tier2_and_clamps_importance(self):
         event = _Event()
         await self.prepare(event, _slot(self.mods.state_machine.ActionType.IDLE_ROAM))

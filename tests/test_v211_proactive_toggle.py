@@ -603,8 +603,9 @@ class TestMainProactiveGating(DatabaseAsyncTestCase):
         )
         assert sent is False
         assert bridge.sent == []
-        # the decision model still ran (target was resolved), but nothing was sent
-        assert len(hub.calls) == 1
+        # v3.4 Route-then-Write filters disabled targets before generation:
+        # no eligible target means the model is never called.
+        assert len(hub.calls) == 0
 
 
 # ==============================================================================

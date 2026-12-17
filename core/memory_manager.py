@@ -45,6 +45,78 @@ MEMORY_TYPE_LABELS = {
 #: 只有这两类「长期人设 / 关系」允许在严苛条件下晋升 T3。
 PROMOTABLE_MEMORY_TYPES = ("profile", "relationship")
 
+#: 记忆受众可见性（v3.4 scene boundaries）:
+#:   private     仅与该用户 1v1 私聊（或同源私聊会话）可见
+#:   group       仅 source_umo 指定的群聊（及该用户自己的私聊）可见
+#:   public_safe 角色自身日常 / 公开安全素材，可在任意场合注入
+VISIBILITY_PRIVATE = "private"
+VISIBILITY_GROUP = "group"
+VISIBILITY_PUBLIC_SAFE = "public_safe"
+MEMORY_VISIBILITIES = (
+    VISIBILITY_PRIVATE,
+    VISIBILITY_GROUP,
+    VISIBILITY_PUBLIC_SAFE,
+)
+
+
+def normalize_memory_visibility(value: Any, default: str = VISIBILITY_PRIVATE) -> str:
+    """Normalize a visibility value into the frozen three-value enum."""
+    text = str(value or "").strip().lower()
+    if text in ("public", "public-safe", "publicsafe"):
+        text = VISIBILITY_PUBLIC_SAFE
+    return text if text in MEMORY_VISIBILITIES else default
+
+
+def is_group_umo(umo: Any) -> bool:
+    """Whether an AstrBot UMO denotes a group chat (``platform:GroupMessage:...``)."""
+    text = str(umo or "").strip()
+    if not text:
+        return False
+    parts = text.split(":", 2)
+    if len(parts) < 2:
+        return False
+    return "group" in parts[1].strip().lower()
+
+
+def visibility_clause(
+    scene: Any, user_id: Any = None, scene_umo: Any = ""
+) -> tuple[str, tuple[Any, ...]]:
+    """Return an SQL predicate + params for a recall scene.
+
+    Empty ``scene`` preserves the legacy (pre-visibility) caller behavior.
+    """
+    name = str(scene or "").strip().lower()
+    if not name:
+        return "", ()
+    uid = str(user_id or "").strip()
+    umo = str(scene_umo or "").strip()
+    if name in ("private", "dm", "1v1", "friend"):
+        if not uid:
+            return "visibility = 'public_safe'", ()
+        # Private: current user's private/group memories + role's public_safe.
+        # A private memory without a user attribution is visible only in its
+        # originating private session (never broadcast to others).
+        return (
+            "(visibility = 'public_safe' "
+            "OR (visibility = 'private' AND (user_id = ? "
+            "OR ((user_id IS NULL OR user_id = '') AND source_umo = ? AND source_umo <> ''))) "
+            "OR (visibility = 'group' AND user_id = ?))",
+            (uid, umo, uid),
+        )
+    if name in ("group", "public_group", "group_chat"):
+        if not umo:
+            return "visibility = 'public_safe'", ()
+        # Public group: only this group's own memories + role's public_safe.
+        return (
+            "(visibility = 'public_safe' "
+            "OR (visibility = 'group' AND source_umo = ?))",
+            (umo,),
+        )
+    if name in ("public", "public_safe", "qzone"):
+        return "visibility = 'public_safe'", ()
+    return "", ()
+
+
 #: 写路径语义去重阈值（余弦相似度 / 字符 Bigram Jaccard）。
 DEDUPE_COSINE_THRESHOLD = 0.85
 DEDUPE_JACCARD_THRESHOLD = 0.65
@@ -257,6 +329,9 @@ class MemoryItem:
     last_reinforced_at: int = 0
     # v2.12: T1 retention start (0 = legacy row -> fall back to created_at)
     tier1_since: int = 0
+    # v3.4 scene-boundary visibility: private / group / public_safe.
+    visibility: str = VISIBILITY_PRIVATE
+    source_umo: str = ""
 
     @classmethod
     def from_row(cls, row: dict[str, Any]) -> "MemoryItem":
@@ -284,6 +359,13 @@ class MemoryItem:
             superseded_by=superseded_by,
             last_reinforced_at=int(row.get("last_reinforced_at") or 0),
             tier1_since=int(row.get("tier1_since") or 0),
+            visibility=normalize_memory_visibility(
+                row.get("visibility"),
+                default=VISIBILITY_PRIVATE
+                if str(row.get("user_id") or "").strip()
+                else VISIBILITY_PUBLIC_SAFE,
+            ),
+            source_umo=str(row.get("source_umo") or ""),
         )
 
     @property
@@ -355,6 +437,14 @@ class MemoryItem:
                 max(0, expires_at - int(time.time())) if expires_at else 0
             ),
             "tier1_expired": bool(expires_at and expires_at <= int(time.time())),
+            # v3.4: audience visibility + origin session (diagnostics / admin).
+            "visibility": self.visibility,
+            "visibility_label": {
+                VISIBILITY_PRIVATE: "私聊专属",
+                VISIBILITY_GROUP: "本群可见",
+                VISIBILITY_PUBLIC_SAFE: "公开安全",
+            }.get(self.visibility, self.visibility),
+            "source_umo": self.source_umo,
         }
 
 
@@ -525,6 +615,8 @@ class MemoryManager:
         event_at: Optional[int] = None,
         embedding: Any = None,
         supersedes_id: Optional[int] = None,
+        visibility: Optional[str] = None,
+        source_umo: Optional[str] = None,
     ) -> int:
         """Insert a memory item (truncated to <=60 chars per design spec).
 
@@ -554,6 +646,17 @@ class MemoryManager:
         imp = max(1, min(10, int(importance)))
         utier = max(1, min(3, int(user_tier)))
         mtype = normalize_memory_type(memory_type)
+        scope_user = str(user_id or "").strip()
+        vis = (
+            normalize_memory_visibility(visibility, "")
+            if visibility
+            else ""
+        )
+        if not vis:
+            vis = (
+                VISIBILITY_PRIVATE if scope_user else VISIBILITY_PUBLIC_SAFE
+            )
+        src_umo = str(source_umo or "").strip()
         mtier = (
             int(memory_tier)
             if memory_tier in (1, 2, 3)
@@ -582,6 +685,8 @@ class MemoryManager:
             memory_type=mtype,
             supersedes_id=supersedes_id,
             now_ts=now_ts,
+            visibility=vis,
+            source_umo=src_umo,
         )
         if duplicate_id:
             existing_row = await self.db.fetchone(
@@ -613,13 +718,13 @@ class MemoryManager:
                 soul_id, user_id, user_tier, memory_tier, content, keywords,
                 importance, vitality, access_count, created_at, last_accessed_at,
                 memory_type, event_at, embedding_json, superseded_by,
-                last_reinforced_at, tier1_since
+                last_reinforced_at, tier1_since, visibility, source_umo
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, NULL, 0, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?)
             """,
             (
                 soul_id,
-                user_id,
+                scope_user or None,
                 utier,
                 mtier,
                 clean_content,
@@ -632,6 +737,8 @@ class MemoryManager:
                 event_ts,
                 _dump_vector(vector),
                 now_ts if mtier == MemoryTier.EPHEMERAL else 0,
+                vis,
+                src_umo,
             ),
         )
         if supersede_target and row_id > 0:
@@ -668,11 +775,68 @@ class MemoryManager:
         return _load_vector(vector) if vector else []
 
     async def _load_dedupe_pool(
-        self, soul_id: str, user_id: Optional[str], limit: Optional[int] = None
+        self,
+        soul_id: str,
+        user_id: Optional[str],
+        limit: Optional[int] = None,
+        visibility: str = "",
+        source_umo: str = "",
     ) -> list[MemoryItem]:
         """Active memories of one soul that may duplicate / supersede a new row."""
         pool_limit = int(limit) if limit else self.dedupe_pool_limit
         uid = str(user_id or "").strip()
+        vis = normalize_memory_visibility(visibility, "") if visibility else ""
+        src = str(source_umo or "").strip()
+        if vis:
+            # v3.4: dedupe only within the same audience bucket, so a private
+            # memory can never swallow a group-triggered write (or vice versa).
+            if vis == VISIBILITY_GROUP:
+                rows = await self.db.fetchall(
+                    """
+                    SELECT * FROM memories
+                    WHERE soul_id = ? AND superseded_by IS NULL
+                      AND visibility = 'group' AND source_umo = ?
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (soul_id, src, pool_limit),
+                )
+            elif vis == VISIBILITY_PUBLIC_SAFE:
+                rows = await self.db.fetchall(
+                    """
+                    SELECT * FROM memories
+                    WHERE soul_id = ? AND superseded_by IS NULL
+                      AND visibility = 'public_safe'
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (soul_id, pool_limit),
+                )
+            elif uid:
+                rows = await self.db.fetchall(
+                    """
+                    SELECT * FROM memories
+                    WHERE soul_id = ? AND superseded_by IS NULL
+                      AND visibility = 'private' AND user_id = ?
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (soul_id, uid, pool_limit),
+                )
+            else:
+                rows = await self.db.fetchall(
+                    """
+                    SELECT * FROM memories
+                    WHERE soul_id = ? AND superseded_by IS NULL
+                      AND visibility = 'private'
+                      AND (user_id IS NULL OR user_id = '')
+                      AND source_umo = ?
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (soul_id, src, pool_limit),
+                )
+            return [MemoryItem.from_row(row) for row in rows]
         if uid:
             rows = await self.db.fetchall(
                 """
@@ -710,6 +874,8 @@ class MemoryManager:
         memory_type: str,
         supersedes_id: Optional[int],
         now_ts: int,
+        visibility: str = "",
+        source_umo: str = "",
     ) -> tuple[Optional[int], Optional[int]]:
         """Return ``(duplicate_id, supersede_target_id)`` for a new memory row.
 
@@ -718,7 +884,12 @@ class MemoryManager:
         row should be inserted and the old one archived afterwards.
         """
         try:
-            pool = await self._load_dedupe_pool(soul_id, user_id)
+            pool = await self._load_dedupe_pool(
+                soul_id,
+                user_id,
+                visibility=visibility,
+                source_umo=source_umo,
+            )
         except Exception as exc:  # noqa: BLE001 - dedupe is best effort
             logger.debug(f"[OnlyYou] load dedupe pool failed: {exc}")
             return None, None
@@ -803,6 +974,8 @@ class MemoryManager:
         user_id: Optional[str] = None,
         limit: int = 40,
         include_superseded: bool = False,
+        scene: str = "",
+        scene_umo: str = "",
     ) -> list[MemoryItem]:
         """
         Retrieve candidate memories for `soul_id` that belong to `user_id` or are shared/public
@@ -814,6 +987,20 @@ class MemoryManager:
             return []
 
         archived_clause = "" if include_superseded else "AND superseded_by IS NULL"
+        vis_sql, vis_params = visibility_clause(scene, user_id, scene_umo)
+        if vis_sql:
+            vis_clause = "AND " + vis_sql
+            rows = await self.db.fetchall(
+                f"""
+                SELECT * FROM memories
+                WHERE soul_id = ? {vis_clause}
+                  {archived_clause}
+                ORDER BY memory_tier DESC, importance DESC, created_at DESC
+                LIMIT ?
+                """,
+                (soul_id,) + tuple(vis_params) + (limit,),
+            )
+            return [MemoryItem.from_row(r) for r in rows]
         if user_id:
             rows = await self.db.fetchall(
                 f"""
@@ -845,6 +1032,8 @@ class MemoryManager:
         query_embedding: Any = None,
         limit: int = 24,
         pool_limit: Optional[int] = None,
+        scene: str = "",
+        scene_umo: str = "",
     ) -> list[MemoryItem]:
         """v2.12 三路混合粗排候选池（Dense / Sparse / Tier 分桶保底）。
 
@@ -862,7 +1051,19 @@ class MemoryManager:
             desired = 24
         pool_cap = int(pool_limit) if pool_limit else self.recall_pool_limit
         uid = str(user_id or "").strip()
-        if uid:
+        vis_sql, vis_params = visibility_clause(scene, user_id, scene_umo)
+        if vis_sql:
+            rows = await self.db.fetchall(
+                f"""
+                SELECT * FROM memories
+                WHERE soul_id = ? AND superseded_by IS NULL
+                  AND {vis_sql}
+                ORDER BY COALESCE(NULLIF(event_at, 0), created_at) DESC, id DESC
+                LIMIT ?
+                """,
+                (soul_id,) + tuple(vis_params) + (int(max(desired, pool_cap)),),
+            )
+        elif uid:
             rows = await self.db.fetchall(
                 """
                 SELECT * FROM memories
@@ -982,6 +1183,9 @@ class MemoryManager:
         per_bucket_limit: int = 15,
         pick: int = 1,
         max_age_seconds: Optional[int] = None,
+        user_id: Optional[str] = None,
+        scene: str = "",
+        scene_umo: str = "",
     ) -> list[MemoryItem]:
         """Sample 1~``pick`` memories for an IDLE_ROAM MEMORY_MUSE prompt (v2.8 §5.3).
 
@@ -1026,17 +1230,23 @@ class MemoryManager:
                 )
                 age_params = (int(time.time()) - age_limit,)
 
+        vis_sql, vis_params = visibility_clause(scene, user_id, scene_umo)
+        visibility_filter = f" AND {vis_sql}" if vis_sql else ""
         pool: list[MemoryItem] = []
         for tier in (MemoryTier.EPHEMERAL, MemoryTier.RECENT, MemoryTier.CORE):
             rows = await self.db.fetchall(
                 f"""
                 SELECT * FROM memories
                 WHERE soul_id = ? AND memory_tier = ? AND superseded_by IS NULL
+                  {visibility_filter}
                   {age_clause}
                 ORDER BY COALESCE(last_accessed_at, 0) ASC, id ASC
                 LIMIT ?
                 """,
-                (soul_id, int(tier)) + age_params + (bucket_limit,),
+                (soul_id, int(tier))
+                + tuple(vis_params)
+                + age_params
+                + (bucket_limit,),
             )
             for row in rows:
                 item = MemoryItem.from_row(row)
@@ -1378,11 +1588,22 @@ class MemoryManager:
         return uids
 
     async def _render_existing_extraction_memories(
-        self, soul_id: str, participant_ids: Optional[list[str]] = None
+        self,
+        soul_id: str,
+        participant_ids: Optional[list[str]] = None,
+        scene: str = "",
+        scene_umo: str = "",
+        user_id: Optional[str] = None,
     ) -> str:
         """Render existing T2/T3 memories of this conversation's participants."""
         try:
-            candidates = await self.retrieve_candidates(soul_id=soul_id, limit=120)
+            candidates = await self.retrieve_candidates(
+                soul_id=soul_id,
+                user_id=user_id,
+                limit=120,
+                scene=scene,
+                scene_umo=scene_umo,
+            )
         except Exception as exc:  # noqa: BLE001 - prompt enrichment is best effort
             logger.debug(f"[OnlyYou] load extraction context failed: {exc}")
             return "（暂无既有长期记忆）"
@@ -1400,6 +1621,39 @@ class MemoryManager:
             if len(lines) >= 10:
                 break
         return "\n".join(lines) if lines else "（暂无既有长期记忆）"
+
+    async def _resolve_actual_user_tier(
+        self, soul_id: str, user_id: Optional[str]
+    ) -> Optional[int]:
+        """Resolve the real per-Soul relation tier (``None`` when unavailable)."""
+        uid = str(user_id or "").strip()
+        if not uid or self.user_relation is None:
+            return None
+        getter = getattr(self.user_relation, "get_user", None)
+        if not callable(getter):
+            return None
+        try:
+            profile = getter(uid, soul_id=soul_id) if soul_id else getter(uid)
+            if inspect.isawaitable(profile):
+                profile = await profile
+        except TypeError:
+            try:
+                profile = getter(uid)
+                if inspect.isawaitable(profile):
+                    profile = await profile
+            except Exception:  # noqa: BLE001 - lookup is best effort
+                return None
+        except Exception as exc:  # noqa: BLE001 - lookup is best effort
+            logger.debug(f"[OnlyYou] actual user tier lookup failed: {exc}")
+            return None
+        if profile is None:
+            return None
+        tier = getattr(profile, "tier", None)
+        try:
+            value = int(getattr(tier, "value", tier) or 1)
+        except (TypeError, ValueError):
+            return None
+        return max(1, min(3, value))
 
     @staticmethod
     def _parse_event_timestamp(item: dict[str, Any], fallback: int) -> int:
@@ -1499,8 +1753,20 @@ class MemoryManager:
 
         anchor_ts = int(now_ts if now_ts is not None else time.time())
         participant_ids = self._transcript_participant_ids(transcript_text)
+        scene_umo = str(umo or "").strip()
+        if scene_umo:
+            scene = "group" if is_group_umo(scene_umo) else "private"
+        else:
+            scene = ""
+        scene_user = (
+            participant_ids[0] if participant_ids and scene == "private" else None
+        )
         existing_memories_text = await self._render_existing_extraction_memories(
-            soul_id, participant_ids=participant_ids
+            soul_id,
+            participant_ids=participant_ids,
+            scene=scene,
+            scene_umo=scene_umo,
+            user_id=scene_user,
         )
         identity_text = (identity_block or "").strip()
         if not identity_text:
@@ -1550,10 +1816,27 @@ class MemoryManager:
             user_id = item.get("user_id")
             if user_id in ("null", "None", ""):
                 user_id = None
-            try:
-                user_tier = max(1, min(3, int(item.get("user_tier") or 1)))
-            except (TypeError, ValueError):
+            uid_text = str(user_id or "").strip() or None
+            # v3.4: never trust the extraction model's user_tier. Resolve the real
+            # per-Soul relation tier (fallback to ordinary L1 when unknown).
+            real_tier = await self._resolve_actual_user_tier(soul_id, uid_text)
+            if real_tier is not None:
+                user_tier = real_tier
+            else:
+                # No relation manager / unknown identity -> conservative L1
+                # (model-invented high tiers must never elevate a memory).
                 user_tier = 1
+            if scene == "group":
+                visibility = VISIBILITY_GROUP
+                source_umo = scene_umo
+            elif scene == "private":
+                visibility = VISIBILITY_PRIVATE
+                source_umo = scene_umo
+            else:
+                visibility = (
+                    VISIBILITY_PRIVATE if uid_text else VISIBILITY_PUBLIC_SAFE
+                )
+                source_umo = scene_umo
             try:
                 importance = max(1, min(10, int(item.get("importance") or 5)))
             except (TypeError, ValueError):
@@ -1595,18 +1878,20 @@ class MemoryManager:
                 content=content[:50],
                 keywords=keywords,
                 importance=importance,
-                user_id=str(user_id) if user_id else None,
+                user_id=uid_text,
                 user_tier=user_tier,
                 memory_tier=mtier,
                 created_at=anchor_ts,
                 memory_type=memory_type,
                 event_at=self._parse_event_timestamp(
                     item,
-                    per_user_event_ts.get(str(user_id), event_ts)
-                    if user_id
+                    per_user_event_ts.get(str(uid_text), event_ts)
+                    if uid_text
                     else event_ts,
                 ),
                 supersedes_id=supersedes_id,
+                visibility=visibility,
+                source_umo=source_umo,
             )
             if row_id > 0:
                 inserted += 1

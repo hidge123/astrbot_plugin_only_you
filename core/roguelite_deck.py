@@ -279,6 +279,9 @@ class SlotInstance:
     delay_minutes: int = 0
     busy_settled: bool = False
     completion_result: str = ""
+    # v3.4: audit-only user id of whoever interrupted a BUSY_TASK block. Never
+    # included in completion text / public Tier 1 memories (scene boundaries).
+    interrupted_by_uid: str = ""
 
     def __post_init__(self) -> None:
         self.start_hour = clamp_hour_of_day(self.start_hour, 0.0)
@@ -297,6 +300,7 @@ class SlotInstance:
         self.armor = max(0, min(100, int(self.armor if self.armor is not None else 50)))
         self.completion_result = str(self.completion_result or "")
         self.busy_settled = bool(self.busy_settled)
+        self.interrupted_by_uid = str(self.interrupted_by_uid or "").strip()
 
     @property
     def action(self) -> ActionType:
@@ -324,6 +328,7 @@ class SlotInstance:
     def reset_busy(self) -> None:
         self.busy_settled = False
         self.completion_result = ""
+        self.interrupted_by_uid = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -341,6 +346,7 @@ class SlotInstance:
             "delay_minutes": int(self.delay_minutes),
             "busy_settled": bool(self.busy_settled),
             "completion_result": self.completion_result,
+            "interrupted_by_uid": self.interrupted_by_uid,
         }
 
     @classmethod
@@ -377,6 +383,7 @@ class SlotInstance:
             delay_minutes=int(data.get("delay_minutes", 0) or 0),
             busy_settled=bool(data.get("busy_settled", False)),
             completion_result=str(data.get("completion_result", "") or ""),
+            interrupted_by_uid=str(data.get("interrupted_by_uid", "") or ""),
         )
 
 
@@ -972,6 +979,7 @@ class RogueliteDeckEngine:
                 first.card_id = second.card_id
                 first.busy_settled = second.busy_settled
                 first.completion_result = second.completion_result
+                first.interrupted_by_uid = second.interrupted_by_uid
             del result[best_index + 1]
 
         # -- too few blocks: split the longest one in half --
@@ -1002,6 +1010,7 @@ class RogueliteDeckEngine:
                 delay_minutes=block.delay_minutes,
                 busy_settled=block.busy_settled,
                 completion_result=block.completion_result,
+                interrupted_by_uid=block.interrupted_by_uid,
             )
             block.end_hour = midpoint
             result.insert(index + 1, clone)

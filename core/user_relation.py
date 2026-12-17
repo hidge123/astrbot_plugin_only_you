@@ -228,6 +228,9 @@ class UserProfile:
     soul_id: str = ""
     # v2.12: 曾用名 / 多端昵称（同一用户在不同群名片、不同平台的历史名字）。
     aliases: list[str] = field(default_factory=list)
+    # v3.4: 管理员 / Pages 手动设定等级的锁定标记；锁定时自动管理员身份不再
+    # 把等级强行覆盖回 ★L3。
+    tier_locked: bool = False
 
     @property
     def canonical_name(self) -> str:
@@ -268,6 +271,7 @@ class UserProfile:
             "attitude": self.attitude,
             # v2.11: per-Soul proactive-message switch (default True).
             "proactive_enabled": bool(self.proactive_enabled),
+            "tier_locked": bool(self.tier_locked),
             "tier": int(self.tier.value),
             "tier_label": self.tier.label,
             "interaction_count": self.interaction_count,
@@ -362,10 +366,16 @@ class UserRelationManager:
         db: DatabaseManager,
         platform_bridge: PlatformBridge,
         plugin_config: dict[str, Any],
+        portrait_manager: Any = None,
     ):
         self.db = db
         self.platform_bridge = platform_bridge
         self.plugin_config = plugin_config
+        # v3.4: optional read-only portrait manager used for cascade cleanup /
+        # account-merge inheritance. When absent a lightweight DB-only instance
+        # is created lazily so deletion / merge still cascades correctly.
+        self.portrait_manager = portrait_manager
+        self._portrait_store_fallback: Any = None
         self._cache: dict[str, UserProfile] = {}
         # ---- v2.9 per-Soul relationship rows: (soul_id, global_uid) -> row dict ----
         self._relation_cache: dict[tuple[str, str], dict[str, Any]] = {}
@@ -379,6 +389,61 @@ class UserRelationManager:
     @property
     def cfg(self) -> dict[str, Any]:
         return self.plugin_config.get("relationship_config", {}) or {}
+
+    # ------------------------------------------------------------------
+    # v3.4: portrait cascade helpers
+    # ------------------------------------------------------------------
+    def set_portrait_manager(self, portrait_manager: Any) -> None:
+        """Attach the shared :class:`PortraitManager` (called by the plugin)."""
+        self.portrait_manager = portrait_manager
+
+    def _portrait_store(self) -> Any:
+        if self.portrait_manager is not None:
+            return self.portrait_manager
+        if self._portrait_store_fallback is None:
+            try:
+                from .portrait_manager import PortraitManager
+
+                self._portrait_store_fallback = PortraitManager(
+                    self.db, None, self.plugin_config
+                )
+            except Exception as exc:  # noqa: BLE001 - cascade is best-effort
+                logger.debug(f"[OnlyYou] portrait store fallback unavailable: {exc}")
+                return None
+        return self._portrait_store_fallback
+
+    async def _cascade_delete_portraits(
+        self, target_type: str, target_id: str, soul_id: str = ""
+    ) -> None:
+        """Delete portrait rows for a removed user / group (never raises)."""
+        tid = str(target_id or "").strip()
+        if not tid:
+            return
+        store = self._portrait_store()
+        handler = None
+        if store is not None:
+            handler = getattr(
+                store, "delete_user" if target_type == "user" else "delete_group", None
+            )
+        if callable(handler):
+            try:
+                await handler(str(soul_id or ""), tid)
+                return
+            except Exception as exc:  # noqa: BLE001 - fall through to direct SQL
+                logger.warning(f"[OnlyYou] cascade delete portrait failed: {exc}")
+        try:
+            if soul_id:
+                await self.db.execute(
+                    "DELETE FROM portraits WHERE soul_id = ? AND target_type = ? AND target_id = ?",
+                    (str(soul_id), str(target_type), tid),
+                )
+            else:
+                await self.db.execute(
+                    "DELETE FROM portraits WHERE target_type = ? AND target_id = ?",
+                    (str(target_type), tid),
+                )
+        except Exception as exc:  # noqa: BLE001 - older DBs may lack portraits
+            logger.debug(f"[OnlyYou] cascade delete portrait SQL failed: {exc}")
 
     # ------------------------------------------------------------------
     # v2.12: slower, effective-reply-only affinity curve
@@ -740,6 +805,7 @@ class UserRelationManager:
             attitude=str(row.get("attitude") or ""),
             proactive_enabled=_as_enabled(row.get("proactive_enabled"), True),
             aliases=aliases,
+            tier_locked=_as_enabled(row.get("tier_locked"), False),
         )
 
     def _remember_alias(self, profile: UserProfile, name: Any) -> bool:
@@ -874,6 +940,7 @@ class UserRelationManager:
             proactive_enabled=profile.proactive_enabled,
             soul_id="",
             aliases=list(profile.aliases),
+            tier_locked=profile.tier_locked,
         )
 
     @staticmethod
@@ -890,6 +957,8 @@ class UserRelationManager:
             # v2.11: proactive-message switch (legacy rows without the column default
             # to True, i.e. exactly the pre-v2.11 behavior).
             "proactive_enabled": _as_enabled(row.get("proactive_enabled"), True),
+            # v3.4: explicit manual tier lock (auto-admin L3 no longer overrides it).
+            "tier_locked": _as_enabled(row.get("tier_locked"), False),
         }
 
     def _apply_relation(
@@ -960,6 +1029,7 @@ class UserRelationManager:
             "nickname": "",
             "attitude": "",
             "proactive_enabled": 1 if profile.proactive_enabled else 0,
+            "tier_locked": 0,
             "updated_at": now,
         }
         try:
@@ -967,8 +1037,8 @@ class UserRelationManager:
                 """
                 INSERT OR IGNORE INTO user_relations (
                     soul_id, global_uid, tier, interaction_count, affinity,
-                    nickname, attitude, proactive_enabled, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    nickname, attitude, proactive_enabled, tier_locked, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     soul,
@@ -979,6 +1049,7 @@ class UserRelationManager:
                     seed["nickname"],
                     seed["attitude"],
                     seed["proactive_enabled"],
+                    seed["tier_locked"],
                     now,
                 ),
             )
@@ -1005,14 +1076,15 @@ class UserRelationManager:
             profile.nickname or "",
             profile.attitude or "",
             1 if profile.proactive_enabled else 0,
+            1 if profile.tier_locked else 0,
             now,
         )
         await self.db.execute(
             """
             INSERT INTO user_relations (
                 soul_id, global_uid, tier, interaction_count, affinity,
-                nickname, attitude, proactive_enabled, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                nickname, attitude, proactive_enabled, tier_locked, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(soul_id, global_uid) DO UPDATE SET
                 tier = excluded.tier,
                 interaction_count = excluded.interaction_count,
@@ -1020,6 +1092,7 @@ class UserRelationManager:
                 nickname = excluded.nickname,
                 attitude = excluded.attitude,
                 proactive_enabled = excluded.proactive_enabled,
+                tier_locked = excluded.tier_locked,
                 updated_at = excluded.updated_at
             """,
             (soul, uid) + payload,
@@ -1033,6 +1106,7 @@ class UserRelationManager:
             "nickname": profile.nickname or "",
             "attitude": profile.attitude or "",
             "proactive_enabled": 1 if profile.proactive_enabled else 0,
+            "tier_locked": 1 if profile.tier_locked else 0,
             "updated_at": now,
         }
 
@@ -1116,7 +1190,11 @@ class UserRelationManager:
         else:
             profile.soul_id = ""
 
-        if cfg_tier is not None and cfg_tier.value > profile.tier.value:
+        if (
+            cfg_tier is not None
+            and not profile.tier_locked
+            and cfg_tier.value > profile.tier.value
+        ):
             profile.tier = cfg_tier
 
         if bump_interaction:
@@ -1412,6 +1490,8 @@ class UserRelationManager:
             user_id=user_id, display_name=display_name, soul_id=soul_id
         )
         profile.tier = new_tier
+        # v3.4: an explicit manual tier edit locks the tier against auto-admin L3.
+        profile.tier_locked = True
         await self.save_user(profile)
         return profile
 
@@ -1566,6 +1646,7 @@ class UserRelationManager:
                        r.nickname AS rel_nickname,
                        r.attitude AS rel_attitude,
                        r.proactive_enabled AS rel_proactive_enabled,
+                       r.tier_locked AS rel_tier_locked,
                        r.updated_at AS rel_updated_at
                 FROM user_relations r
                 JOIN users u ON u.global_uid = r.global_uid
@@ -1591,6 +1672,7 @@ class UserRelationManager:
                         "nickname": row.get("rel_nickname", ""),
                         "attitude": row.get("rel_attitude", ""),
                         "proactive_enabled": row.get("rel_proactive_enabled", 1),
+                        "tier_locked": row.get("rel_tier_locked", 0),
                     }
                     self._apply_relation(profile, soul, relation)
                     relation["soul_id"] = soul
@@ -1673,7 +1755,12 @@ class UserRelationManager:
             # v2.11: per-Soul proactive-message switch (passive replies unaffected).
             profile.proactive_enabled = bool(proactive_enabled)
         if tier in (1, 2, 3):
-            profile.tier = UserTier(int(tier))
+            new_tier = UserTier(int(tier))
+            if new_tier != profile.tier:
+                # v3.4: a manual Page edit changes the tier explicitly -> lock it
+                # so the platform-admin auto-L3 rule never overrides it back.
+                profile.tier = new_tier
+                profile.tier_locked = True
         if affinity is not None:
             profile.affinity = max(0.0, min(100.0, float(affinity)))
         if platform_ids is not None:
@@ -1824,6 +1911,7 @@ class UserRelationManager:
                 "nickname": "",
                 "attitude": "",
                 "proactive_enabled": 1,
+                "tier_locked": 0,
             }
             rel_s = await self._load_relation(row_soul, secondary_uid_value)
             if rel_s is not None:
@@ -1847,6 +1935,13 @@ class UserRelationManager:
                         and _as_enabled(rel_s.get("proactive_enabled"), True)
                     )
                     else 0,
+                    # v3.4: a manually locked tier stays locked after a merge.
+                    "tier_locked": 1
+                    if (
+                        _as_enabled(rel_p.get("tier_locked"), False)
+                        or _as_enabled(rel_s.get("tier_locked"), False)
+                    )
+                    else 0,
                 }
             else:
                 merged = dict(rel_p)
@@ -1854,8 +1949,8 @@ class UserRelationManager:
                 """
                 INSERT INTO user_relations (
                     soul_id, global_uid, tier, interaction_count, affinity,
-                    nickname, attitude, proactive_enabled, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    nickname, attitude, proactive_enabled, tier_locked, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(soul_id, global_uid) DO UPDATE SET
                     tier = excluded.tier,
                     interaction_count = excluded.interaction_count,
@@ -1863,6 +1958,7 @@ class UserRelationManager:
                     nickname = excluded.nickname,
                     attitude = excluded.attitude,
                     proactive_enabled = excluded.proactive_enabled,
+                    tier_locked = excluded.tier_locked,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -1874,6 +1970,7 @@ class UserRelationManager:
                     merged.get("nickname") or "",
                     merged.get("attitude") or "",
                     int(merged.get("proactive_enabled", 1)),
+                    int(merged.get("tier_locked", 0)),
                     int(time.time()),
                 ),
             )
@@ -1886,6 +1983,7 @@ class UserRelationManager:
                 "nickname": merged.get("nickname") or "",
                 "attitude": merged.get("attitude") or "",
                 "proactive_enabled": int(merged.get("proactive_enabled", 1)),
+                "tier_locked": int(merged.get("tier_locked", 0)),
                 "updated_at": int(time.time()),
             }
             await self.db.execute(
@@ -1914,6 +2012,23 @@ class UserRelationManager:
         )
         self._drop_identity_cache(secondary_uid_value)
         self._drop_identity_cache(primary_uid_value)
+        # v3.4: merge read-only user portraits for every Soul (primary wins;
+        # otherwise the secondary portrait is inherited, then deleted).
+        store = self._portrait_store()
+        merge_handler = getattr(store, "on_users_merged", None) if store else None
+        if callable(merge_handler):
+            try:
+                await merge_handler(primary_uid_value, secondary_uid_value)
+            except Exception as exc:  # noqa: BLE001 - portrait merge is best-effort
+                logger.warning(f"[OnlyYou] merge user portraits failed: {exc}")
+        else:
+            try:
+                await self.db.execute(
+                    "DELETE FROM portraits WHERE target_type = 'user' AND target_id = ?",
+                    (secondary_uid_value,),
+                )
+            except Exception as exc:  # noqa: BLE001 - older DBs may lack portraits
+                logger.debug(f"[OnlyYou] merge portrait SQL cleanup failed: {exc}")
 
         if soul:
             merged_profile = await self.get_user(primary_uid_value, soul_id=soul)
@@ -1947,6 +2062,11 @@ class UserRelationManager:
             if not remaining or int(remaining.get("c", 0) or 0) == 0:
                 await self.db.execute("DELETE FROM users WHERE global_uid = ?", (uid,))
                 self._drop_identity_cache(uid)
+                # The identity is gone -> its portraits in every Soul are orphaned.
+                await self._cascade_delete_portraits("user", uid, "")
+            else:
+                # v3.4: deleting one Soul's relation removes only that Soul's portrait.
+                await self._cascade_delete_portraits("user", uid, soul)
             return
         await self.db.execute(
             "DELETE FROM user_relations WHERE global_uid = ?", (uid,)
@@ -1955,6 +2075,7 @@ class UserRelationManager:
             self._relation_cache.pop(key, None)
         await self.db.execute("DELETE FROM users WHERE global_uid = ?", (uid,))
         self._drop_identity_cache(uid)
+        await self._cascade_delete_portraits("user", uid, "")
 
     async def migrate_user_relations(
         self,
@@ -2030,8 +2151,8 @@ class UserRelationManager:
                         """
                         INSERT OR IGNORE INTO user_relations (
                             soul_id, global_uid, tier, interaction_count, affinity,
-                            nickname, attitude, proactive_enabled, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            nickname, attitude, proactive_enabled, tier_locked, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             soul,
@@ -2042,6 +2163,7 @@ class UserRelationManager:
                             identity.nickname or "",
                             identity.attitude or "",
                             1 if identity.proactive_enabled else 0,
+                            0,
                             int(time.time()),
                         ),
                     )
@@ -2054,6 +2176,7 @@ class UserRelationManager:
                         "nickname": identity.nickname or "",
                         "attitude": identity.attitude or "",
                         "proactive_enabled": 1 if identity.proactive_enabled else 0,
+                        "tier_locked": 0,
                         "updated_at": int(time.time()),
                     }
                     stats["relations_created"] += 1
@@ -2244,8 +2367,12 @@ class UserRelationManager:
         await self._persist_groups()
         return profile
 
-    async def delete_group(self, umo: str) -> bool:
-        """Remove one group profile; returns whether it existed (never raises)."""
+    async def delete_group(self, umo: str, soul_id: Optional[str] = None) -> bool:
+        """Remove one group profile; returns whether it existed (never raises).
+
+        v3.4: also cascades the read-only group portrait(s) — all Souls by default,
+        or only ``soul_id`` when explicitly scoped.
+        """
         clean = (umo or "").strip()
         if not clean:
             return False
@@ -2258,4 +2385,5 @@ class UserRelationManager:
         self._group_persist_ts.pop(clean, None)
         if existed:
             await self._persist_groups()
+        await self._cascade_delete_portraits("group", clean, soul_id or "")
         return existed

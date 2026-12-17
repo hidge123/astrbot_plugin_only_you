@@ -95,6 +95,7 @@ class TestUserRelationsSchema(SoulRelationsTestBase):
             "nickname",
             "attitude",
             "proactive_enabled",
+            "tier_locked",
             "updated_at",
         }
 

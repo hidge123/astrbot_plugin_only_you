@@ -262,6 +262,49 @@ class QzonePipeline:
     def _soul_id(soul: Any) -> str:
         return _clean_text(getattr(soul, "soul_id", ""), 120)
 
+    @staticmethod
+    def _profile_uid(profile: Any, fallback_uin: str = "") -> str:
+        """Canonical global uid of an interaction partner (falls back to QQ uin)."""
+        uid = _clean_text(getattr(profile, "global_uid", ""), 120)
+        if uid:
+            return uid
+        return normalize_uin(fallback_uin)
+
+    def _record_qzone_event(
+        self,
+        soul_id: str,
+        text: str,
+        *,
+        kind: str = "post",
+        key: str = "",
+        timestamp: Optional[float] = None,
+        detail: str = "",
+        target_uid: str = "",
+        is_public_self: bool = False,
+    ) -> None:
+        """Bridge one event into the chat summary slot with scene metadata.
+
+        Kept as a small wrapper so older ``SessionBuffer`` signatures remain
+        usable offline while the full contract passes ``target_uid`` /
+        ``is_public_self`` through.
+        """
+        kwargs = {
+            "kind": kind,
+            "key": key,
+            "timestamp": timestamp,
+            "detail": detail,
+        }
+        try:
+            self.session_buffer.record_qzone_event(
+                soul_id,
+                text,
+                target_uid=target_uid,
+                is_public_self=is_public_self,
+                **kwargs,
+            )
+        except TypeError:
+            self.session_buffer.record_qzone_event(soul_id, text, **kwargs)
+
     # ==================================================================
     # SQLite 读写（幂等真源）
     # ==================================================================
@@ -555,7 +598,10 @@ class QzonePipeline:
         user_uid = _clean_text(getattr(profile, "global_uid", ""), 120) or None
         try:
             candidates = await memory_manager.retrieve_candidates(
-                soul_id=soul_id, user_id=user_uid, limit=24
+                soul_id=soul_id,
+                user_id=user_uid,
+                limit=24,
+                scene="public_safe",
             )
         except Exception as exc:  # noqa: BLE001 - recall is best effort
             logger.debug(f"[OnlyYou] qzone thread recall failed: {exc}")
@@ -654,22 +700,83 @@ class QzonePipeline:
             "visual_notes": _clean_text(row.get("visual_notes"), 200) or "画面挺有梗",
         }
 
+    async def _contact_identity_names(self, soul_id: str) -> list[str]:
+        """Display names / nicknames / aliases of the current Soul's contacts.
+
+        Used for deterministic leak validation of ``public_safe`` material fed to
+        ``MEMORY_ECHO``. Strictly scoped to ``soul_id`` (never a global user list).
+        """
+        lister = (
+            getattr(self.user_relation, "list_users", None)
+            if self.user_relation is not None
+            else None
+        )
+        if not callable(lister):
+            return []
+        try:
+            profiles = await lister(soul_id=soul_id)
+        except TypeError:
+            # Legacy relation managers without soul scoping: validation is not
+            # possible, and we must not fall back to a global list.
+            return []
+        except Exception as exc:  # noqa: BLE001 - validation is best effort
+            logger.debug(f"[OnlyYou] qzone contact listing failed: {exc}")
+            return []
+        names: set[str] = set()
+        for profile in profiles or []:
+            for attr in ("display_name", "nickname"):
+                name = _clean_text(getattr(profile, attr, ""), 80).casefold()
+                if name:
+                    names.add(name)
+            aliases = getattr(profile, "aliases", None) or []
+            if isinstance(aliases, str):
+                aliases = [aliases]
+            for alias in aliases:
+                name = _clean_text(alias, 80).casefold()
+                if name:
+                    names.add(name)
+        return sorted(names, key=lambda item: (-len(item), item))
+
+    @staticmethod
+    def _mentions_any_contact(text: str, names: list[str]) -> bool:
+        folded = str(text or "").casefold()
+        return any(name and name in folded for name in names)
+
     async def _pick_memory_material(self, soul_id: str) -> Optional[dict[str, str]]:
+        """Pick a compliant memory for ``MEMORY_ECHO``.
+
+        Only ``visibility='public_safe'`` memories are eligible. Any candidate
+        containing a contact display name / nickname / alias is deterministically
+        rejected with a warning; there is no cross-user or global memory sampling.
+        """
         try:
             rows = await self.db.fetchall(
                 "SELECT content, keywords FROM memories "
                 "WHERE soul_id = ? AND memory_tier = 2 AND superseded_by IS NULL "
+                "AND visibility = 'public_safe' "
                 "ORDER BY vitality DESC, created_at DESC LIMIT 12",
                 (soul_id,),
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[OnlyYou] qzone memory material query failed: {exc}")
             return None
-        rows = [row for row in rows or [] if _clean_text(row.get("content"), 200)]
-        if not rows:
+        contact_names = await self._contact_identity_names(soul_id)
+        compliant: list[dict[str, str]] = []
+        for row in rows or []:
+            content = _clean_text(row.get("content"), 200)
+            if not content:
+                continue
+            haystack = f"{content} {_clean_text(row.get('keywords'), 200)}"
+            if contact_names and self._mentions_any_contact(haystack, contact_names):
+                logger.warning(
+                    "[OnlyYou] Qzone MEMORY_ECHO skipped public_safe memory: "
+                    f"contact name/alias detected (soul={soul_id})"
+                )
+                continue
+            compliant.append({"memory_content": content})
+        if not compliant:
             return None
-        row = self.rng.choice(rows[:6])
-        return {"memory_content": _clean_text(row.get("content"), 200)}
+        return self.rng.choice(compliant[:6])
 
     async def _auto_source_type(
         self, soul_id: str, run: Any, posted_today: set[str]
@@ -710,11 +817,10 @@ class QzonePipeline:
     ) -> tuple[str, bool, str]:
         """Return ``(text, used_fallback, effective_source_type)``.
 
-        ``effective_source_type`` differs from the requested one when that source
-        has no material today (e.g. no settled BUSY_TASK block) and the pipeline
-        degrades to ``PERSONA_MOMENT`` — the persisted ``source_type`` must match
-        what was actually written, otherwise the daily "one post per source"
-        guard would wrongly block a later real BUSY_AFTERMATH post.
+        Missing material or a failed model call returns an empty text with a
+        warning; the pipeline never fabricates deterministic fallback prose.
+        ``used_fallback`` is kept in the tuple for backward compatibility and is
+        always ``False`` now.
         """
         soul_id = self._soul_id(soul)
         now_dt = datetime.now()
@@ -725,7 +831,7 @@ class QzonePipeline:
         speaking_style = _clean_text(getattr(soul, "speaking_style", ""), 200) or "自然口语短句"
 
         prompt = ""
-        fallback = ""
+        skip_reason = ""
         if source_type == "BUSY_AFTERMATH":
             material = self._pick_busy_material(run)
             if material:
@@ -737,7 +843,8 @@ class QzonePipeline:
                     task_title=material["task_title"],
                     completion_result=material["completion_result"],
                 )
-                fallback = f"{material['completion_result']}，总算收尾了。"
+            else:
+                skip_reason = "no settled BUSY_TASK material"
         elif source_type == "SURF_THOUGHT":
             material = await self._pick_surf_material(soul_id)
             if material:
@@ -750,7 +857,8 @@ class QzonePipeline:
                     video_commentary=material["video_commentary"],
                     visual_notes=material["visual_notes"],
                 )
-                fallback = f"刚刷到《{material['video_title']}》，{material['video_commentary']}。"
+            else:
+                skip_reason = "no high-score SURF material"
         elif source_type == "MEMORY_ECHO":
             material = await self._pick_memory_material(soul_id)
             if material:
@@ -761,9 +869,9 @@ class QzonePipeline:
                     current_time=current_time,
                     memory_content=material["memory_content"],
                 )
-                fallback = "突然想起以前的一些事，感觉时间过得真快。"
-        if not prompt:  # PERSONA_MOMENT + any missing material
-            source_type = "PERSONA_MOMENT"
+            else:
+                skip_reason = "no compliant public_safe memory material"
+        elif source_type == "PERSONA_MOMENT":
             prompt = templates.QZONE_POST_PERSONA_MOMENT_PROMPT.format(
                 soul_name=soul_name,
                 archetype=archetype,
@@ -773,13 +881,24 @@ class QzonePipeline:
                 current_slot_title=slot_title,
                 soul_summary=self._soul_summary(soul) or "（角色卡暂无摘要）",
             )
-            fallback = f"{time_period_label(now_dt)}的{slot_title}，安静得刚好。"
+        else:
+            skip_reason = f"unknown source type {source_type}"
+        if not prompt:
+            logger.warning(
+                f"[OnlyYou] Qzone post skipped: {skip_reason or 'no compliant material'} "
+                f"(source={source_type}, soul={soul_id})"
+            )
+            return "", False, source_type
 
         raw = await self._call_text(prompt, soul, role="main")
         text = self.normalize_generated_text(raw, 120)
-        if text:
-            return text, False, source_type
-        return self.normalize_generated_text(fallback, 120), True, source_type
+        if not text:
+            logger.warning(
+                "[OnlyYou] Qzone post skipped: model returned empty text "
+                f"(source={source_type}, soul={soul_id})"
+            )
+            return "", False, source_type
+        return text, False, source_type
 
     async def draft_post(
         self,
@@ -799,13 +918,17 @@ class QzonePipeline:
         text, used_fallback, effective_source = await self._generate_post_text(
             soul, requested, run=run, current_slot=current_slot
         )
-        return {
+        draft = {
             "source_type": effective_source,
             "source_label": _SOURCE_LABELS.get(effective_source, effective_source),
             "content": text,
             "chars": len(text),
             "fallback": used_fallback,
+            "skipped": not text,
         }
+        if not text:
+            draft["message"] = "没有合规素材或模型未生成内容，已跳过本次发说说"
+        return draft
 
     # ==================================================================
     # 发说说 / 删说说
@@ -898,12 +1021,14 @@ class QzonePipeline:
             soul_id, tid, author_uin, True, source, text, int(now_ts)
         )
         try:
-            self.session_buffer.record_qzone_event(
+            self._record_qzone_event(
                 soul_id,
                 f"你发了说说：「{text[:60]}」",
                 kind="post",
                 key=tid,
                 timestamp=now_ts,
+                target_uid="",
+                is_public_self=True,
             )
         except Exception as exc:  # noqa: BLE001 - bridge is best effort
             logger.debug(f"[OnlyYou] qzone event record failed: {exc}")
@@ -915,6 +1040,8 @@ class QzonePipeline:
                 importance=3,
                 memory_tier=1,
                 memory_type="episode",
+                visibility="public_safe",
+                source_umo="",
             )
         except Exception as exc:  # noqa: BLE001 - memory is best effort
             logger.debug(f"[OnlyYou] qzone post memory failed: {exc}")
@@ -1196,8 +1323,9 @@ class QzonePipeline:
         """Bridge one successful public interaction into layer 2 + layer 3."""
         soul_id = self._soul_id(soul)
         profile_text = self._target_profile_text(profile)
+        target_uid = self._profile_uid(profile, comment.uin)
         try:
-            self.session_buffer.record_qzone_event(
+            self._record_qzone_event(
                 soul_id,
                 f"你发了说说：「{post_content[:50]}」",
                 kind="post",
@@ -1208,6 +1336,8 @@ class QzonePipeline:
                     f"{_clean_text(comment.name, 40) or '好友'} 评论："
                     f"「{_clean_text(comment.content, 60)}」 → 你回复：「{reply_text[:60]}」"
                 ),
+                target_uid=target_uid,
+                is_public_self=True,
             )
         except Exception as exc:  # noqa: BLE001 - bridge is best effort
             logger.debug(f"[OnlyYou] qzone event record failed: {exc}")
@@ -1224,6 +1354,8 @@ class QzonePipeline:
                 user_tier=int(getattr(getattr(profile, "tier", None), "value", 1) or 1),
                 memory_tier=1,
                 memory_type="episode",
+                visibility="private",
+                source_umo="",
             )
         except Exception as exc:  # noqa: BLE001 - memory is best effort
             logger.debug(f"[OnlyYou] qzone interaction memory failed: {exc}")
@@ -1509,8 +1641,9 @@ class QzonePipeline:
         soul_id = self._soul_id(soul)
         profile_text = self._target_profile_text(profile)
         friend_name = _clean_text(item.name, 40) or "好友"
+        target_uid = self._profile_uid(profile, item.uin)
         try:
-            self.session_buffer.record_qzone_event(
+            self._record_qzone_event(
                 soul_id,
                 (
                     f"你给 {profile_text['tier_label']} {friend_name} 的说说"
@@ -1519,6 +1652,8 @@ class QzonePipeline:
                 kind="friend",
                 key=item.tid,
                 timestamp=now,
+                target_uid=target_uid,
+                is_public_self=False,
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[OnlyYou] qzone event record failed: {exc}")
@@ -1546,6 +1681,8 @@ class QzonePipeline:
                 user_tier=int(getattr(getattr(profile, "tier", None), "value", 1) or 1),
                 memory_tier=1,
                 memory_type="episode",
+                visibility="private",
+                source_umo="",
             )
         except Exception as exc:  # noqa: BLE001 - memory is best effort
             logger.debug(f"[OnlyYou] qzone friend memory failed: {exc}")
@@ -1655,6 +1792,11 @@ class QzonePipeline:
                         stats["message"] = f"已发布说说（{draft['source_label']}）"
                     else:
                         stats["message"] = str(result.get("message") or "发布失败")
+                elif draft.get("skipped"):
+                    stats["message"] = str(
+                        draft.get("message")
+                        or "没有合规素材或模型未生成内容，已跳过本次发说说"
+                    )
         except Exception as exc:  # noqa: BLE001 - publishing must never break the tick
             logger.warning(f"[OnlyYou] Qzone publish failed: {exc}")
         if not stats["message"]:
