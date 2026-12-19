@@ -41,6 +41,8 @@ v3.3.1 的修复与默认值调整（Patch，无数据库迁移）：
 - **工具历史不再阻断 Persona 接管**：AstrBot 会把已完成工具调用的 `role="tool"` 消息持久化进会话历史；旧守卫检查整个 `req.contexts` 列表，首次工具调用后每轮都跳过角色卡接管，导致原生旧 Persona（例如 `酒狐v1.8`）重新主导回复。现在只检查 contexts 尾部是否为进行中的工具轮次，且角色卡接管始终先执行。
 - **关系页 / 记忆页平台范围收敛**：用户详情的平台下拉只列出当前角色已绑定的机器人接口，已有账号行仍可编辑或移除；记忆页用户筛选请求 `users/list` 时携带当前 `soul_id`，不再混入未绑定平台的用户。
 - **空间说说工具默认仅 ★L3**：`agent_tools_config.tool_publish_qzone_min_tier` 默认值调整为 3；已保存过该配置的值保持不变，可在「设置 → Agent 工具」调整。
+- **模型页收敛到 AstrBot 已配置模型**：模型字段改为按所选 AstrBot 提供商源加载的已配置模型下拉（不再远程拉取候选 / 手填模型名）；自建 Provider 实例复制该模型条目的平台参数（`custom_extra_body` / `modalities` / `max_context_tokens` / `reasoning` 等），调用参数与 AstrBot 配置一致。已有 Soul 中引用了未配置模型的旧值会保留并标注「未在 AstrBot 配置」，建议改选已配置模型；新的选择只能来自已配置模型下拉。
+- **判断模型阈值迁移到设置页**：`decision.threshold` 从 Soul `model_config` 移除，改为 Pages「设置 → 读空气与防抖 → 判断模型回复阈值」（`atmosphere_config.decision_reply_threshold`，0~1，默认 0.5）。旧 Soul 中保存的 `decision.threshold` 会被归一化丢弃；若之前改过该值，请在设置页重新设置。
 - **回滚**：纯代码 / 前端修复，回退旧版不会影响数据；旧版会重新出现工具历史后的人设回退与平台候选过宽问题。
 
 v3.3.0 的空间 / 表情包 / Agent 工具集升级（Minor，纯加法迁移）：

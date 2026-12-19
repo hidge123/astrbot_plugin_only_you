@@ -91,6 +91,18 @@ class TestRuntimeConfigSchema(unittest.TestCase):
         assert fields["auto_promote_l2_min_affinity"].default == 30.0
         assert not ({"core_user_ids", "important_user_ids"} & set(fields))
 
+    def test_decision_reply_threshold_lives_in_atmosphere_settings(self):
+        fields = config_manager.SECTION_MAP["atmosphere"].field_map()
+        assert "decision_reply_threshold" in fields
+        field = fields["decision_reply_threshold"]
+        assert field.type == "float"
+        assert field.default == 0.5
+        assert config_manager.coerce_field_value(field, -1) == 0.0
+        assert config_manager.coerce_field_value(field, 2) == 1.0
+        assert "decision_reply_threshold" not in config_manager.default_values().get(
+            "relationship_config", {}
+        )
+
     def test_section_titles_are_short_and_emoji_free(self):
         """The Pages「设置」tab rail must stay scannable (no emoji, <= 8 chars)."""
         for section in config_manager.SECTIONS:

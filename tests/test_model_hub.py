@@ -116,7 +116,7 @@ class TestNormalizeModelConfig(unittest.TestCase):
         assert cfg["decision"]["inherit"] is True
         assert cfg["decision"]["inherit_from"] == "main"
         assert cfg["decision"]["mode"] == "chat"
-        assert cfg["decision"]["threshold"] == 0.5
+        assert "threshold" not in cfg["decision"]
         assert cfg["vision"]["inherit"] is True
         assert cfg["tts"]["mode"] == "off"
         assert cfg["tts"]["scope"] == "private"

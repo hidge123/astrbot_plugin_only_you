@@ -27,7 +27,9 @@ Design rules (CONTRACTS.md §2.1):
    show up in AstrBot's own model list.
 """
 
+import copy
 import inspect
+import json
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -92,6 +94,9 @@ class ProviderFactory:
         # (source_id, model) -> provider instance (either reused AstrBot instance or
         # plugin-built one).
         self._chat_cache: Dict[Tuple[str, str], Any] = {}
+        # (source_id, model) -> serialized merged config of the plugin-built
+        # instance, used to rebuild when AstrBot's model parameters change.
+        self._chat_config_signatures: Dict[Tuple[str, str], str] = {}
         # misc key -> TTS provider instance
         self._tts_cache: Dict[str, Any] = {}
         # v2.12: (kind, cache_key) -> embedding / rerank provider instance.
@@ -147,6 +152,40 @@ class ProviderFactory:
             if isinstance(entry, dict) and _clean(entry.get("id")) == provider_id:
                 return entry
         return None
+
+    def _find_configured_model_entry(
+        self, source_id: str, model: str, provider_type: str = ""
+    ) -> Optional[dict]:
+        """Return the AstrBot provider entry configured for ``(source, model)``.
+
+        AstrBot stores each configured model as an entry of ``providers_config``
+        (``provider_source_id`` + ``model`` + per-model parameters such as
+        ``custom_extra_body`` / ``modalities`` / ``max_context_tokens``).  When
+        several entries share the same pair, prefer an enabled one so the plugin
+        copies the exact parameters the platform uses.
+        """
+        source_id = _clean(source_id)
+        model = _clean(model)
+        if not source_id or not model:
+            return None
+        kind = _clean(provider_type).lower()
+        matches: List[dict] = []
+        for entry in self._providers_config():
+            if not isinstance(entry, dict):
+                continue
+            if _clean(entry.get("provider_source_id")) != source_id:
+                continue
+            if _clean(entry.get("model")) != model:
+                continue
+            if kind:
+                entry_type = _clean(entry.get("provider_type")).lower()
+                if entry_type and entry_type != kind:
+                    continue
+            matches.append(entry)
+        for entry in matches:
+            if entry.get("enable") is True:
+                return entry
+        return matches[0] if matches else None
 
     def _provider_cls_map(self) -> dict:
         """Resolve AstrBot's module level ``provider_cls_map`` without hard imports."""
@@ -266,6 +305,33 @@ class ProviderFactory:
         merged["id"] = entry.get("id") or merged.get("id") or ""
         return merged
 
+    def _configured_chat_entry(self, source_id: str, model: str) -> Optional[dict]:
+        """Return a copy of the AstrBot-configured chat entry in plugin form."""
+        configured = self._find_configured_model_entry(
+            source_id, model, "chat_completion"
+        )
+        if configured is None:
+            return None
+        entry = copy.deepcopy(configured)
+        entry["id"] = f"{self.CHAT_ID_PREFIX}{source_id}::{model}"
+        entry["enable"] = True
+        entry["provider_source_id"] = source_id
+        entry["model"] = model
+        return entry
+
+    def _chat_config_signature(self, source_id: str, model: str) -> str:
+        """Fingerprint the AstrBot model parameters for cache invalidation."""
+        entry = self._configured_chat_entry(source_id, model)
+        if entry is None:
+            return ""
+        try:
+            config = self._resolve_env_keys(self._merge_provider_config(entry))
+            return json.dumps(
+                config, sort_keys=True, default=str, ensure_ascii=False
+            )
+        except Exception:
+            return ""
+
     def _is_loaded_instance(self, instance: Any) -> bool:
         """True when ``instance`` is plugin-owned or still known to AstrBot."""
         if instance is None:
@@ -375,7 +441,12 @@ class ProviderFactory:
         return provider_type in ("", "chat_completion")
 
     async def list_models(self, source_id: str) -> List[dict]:
-        """List models of ``source_id``: local ``providers_config`` + remote ``get_models``."""
+        """List models configured under ``source_id`` in AstrBot providers.
+
+        Only entries already configured in AstrBot's provider list are returned;
+        the plugin never probes the provider API for remote models so the model
+        page cannot pick models that the platform does not know about.
+        """
         source_id = _clean(source_id)
         if not source_id:
             return []
@@ -406,48 +477,6 @@ class ProviderFactory:
                 )
         except Exception as exc:
             logger.warning(f"[OnlyYou] list_models(config) failed: {exc}")
-
-        source = self._find_source(source_id)
-        if source is None or not self._is_chat_source(source):
-            return models
-
-        # Remote probing with a temporary instance; ignore every failure silently.
-        temp_instance = None
-        try:
-            temp_model = models[0]["model"] if models else ""
-            temp_instance = await self._instantiate_chat_provider(source_id, temp_model)
-            if temp_instance is None:
-                return models
-            get_models = getattr(temp_instance, "get_models", None)
-            if not callable(get_models):
-                return models
-            remote_models = await get_models() or []
-            for raw in _as_list(remote_models):
-                name = _clean(raw)
-                if not name or name in seen:
-                    continue
-                seen.add(name)
-                models.append(
-                    {
-                        "model": name,
-                        "id": "",
-                        "enable": False,
-                        "modalities": [],
-                        "source": "remote",
-                    }
-                )
-        except Exception as exc:
-            logger.debug(f"[OnlyYou] list_models(remote) skipped: {exc}")
-        finally:
-            if temp_instance is not None:
-                try:
-                    terminate = getattr(temp_instance, "terminate", None)
-                    if callable(terminate):
-                        result = terminate()
-                        if hasattr(result, "__await__"):
-                            await result
-                except Exception:
-                    pass
         return models
 
     def list_tts_providers(self) -> List[dict]:
@@ -666,16 +695,25 @@ class ProviderFactory:
             EMBEDDING_ID_PREFIX if kind == "embedding" else RERANK_ID_PREFIX
         )
         try:
-            entry = {
-                "id": f"{id_prefix}{source_id}::{model}",
-                "enable": True,
-                "provider_source_id": source_id,
-                "provider_type": kind,
-                "model": model,
-                "modalities": [],
-                "custom_extra_body": {},
-                "max_context_tokens": 0,
-            }
+            configured = self._find_configured_model_entry(source_id, model, kind)
+            if configured is not None:
+                entry = copy.deepcopy(configured)
+                entry["id"] = f"{id_prefix}{source_id}::{model}"
+                entry["enable"] = True
+                entry["provider_source_id"] = source_id
+                entry["provider_type"] = kind
+                entry["model"] = model
+            else:
+                entry = {
+                    "id": f"{id_prefix}{source_id}::{model}",
+                    "enable": True,
+                    "provider_source_id": source_id,
+                    "provider_type": kind,
+                    "model": model,
+                    "modalities": [],
+                    "custom_extra_body": {},
+                    "max_context_tokens": 0,
+                }
             config = self._merge_provider_config(entry)
             config = self._resolve_env_keys(config)
             config["model"] = model
@@ -892,15 +930,24 @@ class ProviderFactory:
             return None
 
         try:
-            entry = {
-                "id": f"{self.CHAT_ID_PREFIX}{source_id}::{model}",
-                "enable": True,
-                "provider_source_id": source_id,
-                "model": model,
-                "modalities": [],
-                "custom_extra_body": {},
-                "max_context_tokens": 0,
-            }
+            entry = self._configured_chat_entry(source_id, model)
+            # When configured, the entry is a copy of the exact per-model config
+            # in AstrBot, so invocation parameters (custom_extra_body /
+            # modalities / max_context_tokens / reasoning / ...) match the platform.
+            if entry is None:
+                logger.warning(
+                    f"[OnlyYou] model {source_id}/{model} is not configured in "
+                    "AstrBot provider config; falling back to source defaults"
+                )
+                entry = {
+                    "id": f"{self.CHAT_ID_PREFIX}{source_id}::{model}",
+                    "enable": True,
+                    "provider_source_id": source_id,
+                    "model": model,
+                    "modalities": [],
+                    "custom_extra_body": {},
+                    "max_context_tokens": 0,
+                }
             config = self._merge_provider_config(entry)
             config = self._resolve_env_keys(config)
             config["model"] = model
@@ -996,10 +1043,50 @@ class ProviderFactory:
                         self._main_instance = None
                     self._chat_cache.pop(cache_key, None)
                 else:
-                    return cached
+                    if id(cached) in self._owned_ids:
+                        current_signature = self._chat_config_signature(
+                            source_id, model
+                        )
+                        cached_signature = self._chat_config_signatures.get(
+                            cache_key, ""
+                        )
+                        if (
+                            current_signature
+                            and current_signature != cached_signature
+                        ):
+                            # AstrBot model parameters changed; drop and rebuild.
+                            self._chat_cache.pop(cache_key, None)
+                            self._chat_config_signatures.pop(cache_key, None)
+                            self._owned_ids.discard(id(cached))
+                            try:
+                                self._owned_instances.remove(cached)
+                            except ValueError:
+                                pass
+                            registered_id = self._registered_main_ids.pop(
+                                id(cached), None
+                            )
+                            if registered_id:
+                                try:
+                                    self._inst_map().pop(registered_id, None)
+                                except Exception:
+                                    pass
+                            if cached is self._main_instance:
+                                self._main_instance = None
+                            try:
+                                terminate = getattr(cached, "terminate", None)
+                                if callable(terminate):
+                                    result = terminate()
+                                    if inspect.isawaitable(result):
+                                        await result
+                            except Exception:
+                                pass
+                            cached = None
+                    if cached is not None:
+                        return cached
             else:
                 # The AstrBot instance was reloaded/terminated; drop the stale cache.
                 self._chat_cache.pop(cache_key, None)
+                self._chat_config_signatures.pop(cache_key, None)
 
         reused = self.find_reusable_chat_provider(source_id, model)
         if reused is not None:
@@ -1011,6 +1098,9 @@ class ProviderFactory:
             return None
         self._track_owned(instance)
         self._chat_cache[cache_key] = instance
+        self._chat_config_signatures[cache_key] = self._chat_config_signature(
+            source_id, model
+        )
         return instance
 
     def register_main(self, instance: Any, provider_id: Optional[str] = None) -> str:
@@ -1229,6 +1319,7 @@ class ProviderFactory:
         self._owned_instances.clear()
         self._owned_ids.clear()
         self._chat_cache.clear()
+        self._chat_config_signatures.clear()
         self._tts_cache.clear()
         self._vector_cache.clear()
         self._registered_main_ids.clear()

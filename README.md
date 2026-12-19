@@ -64,9 +64,9 @@
 
 ### ⑦ 插件自治多角色模型（v2.8：按 Soul 独立配置；v2.12 扩为 6 角色）
 - **角色拆分**：**主模型（`main`，基模 / 必填；承担 AI 造卡 / 记忆提炼 / 日程微调文案 / 繁忙成果 / 主动消息等后台生成）**、**对话（`dialogue`，只生成聊天回复，默认继承主模型）**、**决策（`decision`，只做读空气 / 是否接话判断，默认继承主模型）**、**视频解析（`vision`，默认继承主模型）**、**语音（`tts`）**；v2.12 另增 **向量（`embedding`）** 与 **重排（`rerank`）** 两个 RAG 角色（`off | provider | source` 三档，不参与继承，关闭即自动降级）。`dialogue` / `decision` / `vision` 均可改为独立配置；关闭继承且留空即停用该角色（不回退基模）；`tts` 不继承，`mode="off"` 即关闭。
-- **决策双模式（`decision.mode`）**：`chat` = 普通聊天模型输出 JSON 判定；`judge` = OpenRouter Decisions API 的 Jev 等 System-One 判断模型，返回 `REPLY` / `IGNORE` 概率，按 `decision.threshold`（默认 0.5）裁决。判断模型与其他模型一样必须选择提供商源（Jev 需 OpenRouter 或兼容网关），源 / 模型留空即未配置。
+- **决策双模式（`decision.mode`）**：`chat` = 普通聊天模型输出 JSON 判定；`judge` = OpenRouter Decisions API 的 Jev 等 System-One 判断模型，返回 `REPLY` / `IGNORE` 概率，按 Pages「设置 → 读空气与防抖 → 判断模型回复阈值」（`decision_reply_threshold`，默认 0.5）裁决。判断模型与其他模型一样必须选择提供商源（Jev 需 OpenRouter 或兼容网关），源 / 模型留空即未配置。
 - **按角色而不是按平台**：模型配置存放在**每个 Soul 自己的 JSON** 的 `model_config` 字段中；`ModelHub` 在 `main.py` 接线 `attach_soul_manager()` 后，读写 / 解析 / 测试 / TTS 接口全部支持可选 `soul_id`（缺省 = 默认角色，传 `umo` 时先按 UMO 路由出角色）。
-- **不重复配置密钥**：`core/provider_factory.py` 从 AstrBot 提供商源 + 模型名构建实例；平台已有同源同模型且启用的实例则直接复用。
+- **模型与参数统一**：模型页只允许从 AstrBot 提供商源下已配置的模型中选择，不再远程拉取候选或手填模型名；`core/provider_factory.py` 的自建实例按同源同模型复制 AstrBot 平台配置（含 `custom_extra_body` / `modalities` / `max_context_tokens` / `reasoning` 等调用参数），平台已有同源同模型且启用的实例则直接复用，不重复配置密钥。
 - **对话模型仍走原生管线**：门禁放行后执行 `event.set_extra("selected_provider", dialogue_provider_id)`，AstrBot `_select_provider()` 会解析该 extra（`provider_manager.inst_map`），分段回复、流式输出、工具调用全部保留；插件自建主模型注册为 **`onlyyou::main::<soul_id>`**（旧全局路径 `onlyyou::main` 保留兼容），不出现在平台模型列表，换模型 / 卸载时注销对应实例。
 - **TTS 插件自治**：三种来源（关闭 / 提供商源自建 / AstrBot TTS）、触发概率、生效范围（私聊 / L3 / 全部）、语音 + 文字双发；`on_decorating_result` 钩子**先于原生分段回复与原生 TTS** 执行，不会重复播报。
 - **不重造轮子、不与平台配置打架**：黑白名单 100% 遵循平台；被动消息通过 `event.should_call_llm(True/False)` 协同原生管线；后台主动消息复用平台 `segmented_reply` 参数；用户发图走平台原生多模态/识图管线。
@@ -91,7 +91,7 @@
 ### ⑪ 模型多角色按 Soul 独立配置
 - 每个角色一套 `main / dialogue / decision / vision / tts`（另含 RAG 角色），存于 Soul JSON 的 `model_config`；对话模型的 `onlyyou::main::<soul_id>` 实例化与释放按角色进行。
 - 旧版全局 `plugin_settings["model_config"]` 保留兼容：首次启动一次性迁移到「基模为空」的角色（flag `model_config_migrated_to_souls`，不删旧键）；`ModelHub` 未接线 SoulManager 时保持旧全局行为。旧角色布局（main=对话、decision=混合）由 `model_role_layout_migrated_v2` 一次性迁移为「主模型基模」布局。
-- Pages「模型」页顶部展示当前角色，读取 / 保存均带 `?soul_id=` / `{soul_id, model_config}`，切换角色即重新加载该角色的模型状态；决策卡可切换「通用模型（JSON）/ 判断模型（Jev / Decisions API）」。
+- Pages「模型」页顶部展示当前角色，读取 / 保存均带 `?soul_id=` / `{soul_id, model_config}`，切换角色即重新加载该角色的模型状态；模型只能从 AstrBot 提供商已配置的模型中选择，决策卡可切换「通用模型（JSON）/ 判断模型（Jev / Decisions API）」，判断回复阈值在「设置 → 读空气与防抖」统一配置。
 
 ### ⑫ 赛博冲浪分享五道门禁 + 按角色总开关（v2.8）
 一次 SURF 视频要**同时**满足以下五道门禁、且存在 ★L3 私聊目标，才会主动分享；否则只写入看片记忆、不打扰用户：
@@ -212,7 +212,7 @@
   "model_config": {
     "main":     { "source_id": "openai", "model": "gpt-4.1" },
     "dialogue": { "inherit": true, "inherit_from": "main", "source_id": "", "model": "" },
-    "decision": { "inherit": true, "inherit_from": "main", "source_id": "", "model": "", "mode": "chat", "threshold": 0.5, "endpoint": "" },
+    "decision": { "inherit": true, "inherit_from": "main", "source_id": "", "model": "", "mode": "chat", "endpoint": "" },
     "vision":   { "inherit": true, "inherit_from": "main", "source_id": "", "model": "" },
     "tts":      { "mode": "off", "source_id": "", "model": "", "voice": "", "provider_id": "", "probability": 1.0, "scope": "private", "dual_output": false }
   },
@@ -313,7 +313,7 @@ OnlyYou/
 1. **安装**：将插件目录放入 AstrBot 的 `data/plugins/astrbot_plugin_only_you`，安装 `requirements.txt` 依赖，重启 / 热重载插件（要求 AstrBot `>= v4.5.7`）。
 2. **配置**：
    - 在 Pages「设置」页统一调整 Roguelite / 主动搭话 / 读空气 / 记忆与 RAG / 关系成长 / 冲浪抓取（保存后热更新即时生效；角色总开关、后台视频源、用户等级名单仍由各业务页 / Soul JSON 管理）；
-   - 打开插件 Pages 控制台，在「模型」页为**当前角色**配置 **主模型（基模 · 必填）/ 对话 / 决策 / 视频解析 / TTS**（配置写入该角色 `souls/<soul_id>.json` 的 `model_config`）；
+   - 打开插件 Pages 控制台，在「模型」页为**当前角色**配置 **主模型（基模 · 必填）/ 对话 / 决策 / 视频解析 / TTS**（配置写入该角色 `souls/<soul_id>.json` 的 `model_config`；模型选项来自 AstrBot 提供商中已配置的模型，调用参数与平台一致）；
    - 在「角色卡」页手填或 AI 生成角色卡；在「会话 / 机器人接口」页把机器人接口绑定到角色并设置默认角色兜底。
 3. **从旧版本升级到 v3.3**：**先备份 `only_you.db`（以及整个插件数据目录），再阅读 [docs/UPGRADE.md](docs/UPGRADE.md) 执行升级与迁移校验**。首次启动会自动把旧 SQLite 角色数据落盘为 `souls/*.json`、迁移旧 UMO 绑定与全局模型配置，并把 `users` 关系列按角色拆分到 `user_relations`；v2.11 另会幂等补充 `proactive_enabled` 列（一次性 flag 全部成功才写入，失败下次启动自动重试）。
 4. **本地离线测试（零网络、无需安装 AstrBot / pytest）**：

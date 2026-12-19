@@ -413,12 +413,12 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 **决策方式（`decision.mode`）**：
 
 - `chat`（默认）：普通聊天模型接收读空气 Prompt，输出 `{"decision":"REPLY|IGNORE","confidence":…}`。
-- `judge`：走 OpenRouter Decisions API（`https://openrouter.ai/api/alpha/decisions`），用 `choice` 型问题（`REPLY` / `IGNORE`）返回概率，不生成文本；`decision.threshold`（0~1，默认 0.5）为 REPLY 概率门槛。Jev（`~typesafe/jev-latest` / `typesafe/jev-1.14`）与 OpenRouter 上其他 decisions 模型共用该协议。
+- `judge`：走 OpenRouter Decisions API（`https://openrouter.ai/api/alpha/decisions`），用 `choice` 型问题（`REPLY` / `IGNORE`）返回概率，不生成文本；REPLY 概率门槛统一由 Pages「设置 → 读空气与防抖 → 判断模型回复阈值」的 `atmosphere_config.decision_reply_threshold`（0~1，默认 0.5）控制，不再写在 Soul 的 `model_config.decision` 中。Jev（`~typesafe/jev-latest` / `typesafe/jev-1.14`）与 OpenRouter 上其他 decisions 模型共用该协议。
 - 判断模型与普通模型一样必须选择提供商源，使用该源的 API Key；源 / 模型留空即未配置，不回退环境变量。`decision.endpoint` 可覆盖接口地址（自定义网关）。密钥不会出现在 Web API 状态里。
 
 ### 9.2 Provider 与主模型
 
-- `provider_factory.py` 是唯一触碰 AstrBot Provider 内部结构的模块：优先复用已启用且同源同模型的实例，否则按 `(source_id, model)` 自建并初始化。
+- `provider_factory.py` 是唯一触碰 AstrBot Provider 内部结构的模块：模型清单只读取 AstrBot `providers_config` 中已配置的模型（`models/list` 不探测远端 API）；优先复用已启用且同源同模型的实例，否则按 `(source_id, model)` 自建并初始化，自建实例完整复制该模型条目的平台参数（`custom_extra_body` / `modalities` / `max_context_tokens` / `reasoning` 等），保证调用参数与 AstrBot 平台配置一致。
 - 自建实例不进入平台 `provider_insts`；**对话模型**按需注册为 `onlyyou::main::<soul_id>`（历史 id 前缀保持不变），换模型 / 删除角色 / 卸载时移除并 `terminate()`。主模型 / 决策模型不会注册为聊天 Provider。
 - 门禁与读空气放行后执行 `event.set_extra("selected_provider", dialogue_provider_id)`，AstrBot `_select_provider()` 从 `provider_manager.inst_map` 解析该实例，分段 / 流式 / 工具调用能力不变。
 
@@ -465,7 +465,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 3. `IDLE` 下被直接提及（`@` / 唤醒 / 引用）快速放行，不经过门闸。
 4. **概率 / 预算门闸**（仅非 @ 普通群消息）：`reply_gate_enabled`（默认 `true`）关闭时直接通过；否则先按 `random.random()*100 < reply_gate_probability`（默认 `80`，clamp 0~100）抽样，再按 `reply_gate_hourly_limit`（默认 `0` = 不限）做同一 UMO 的滚动 1 小时上限。未通过则放弃本轮：**不推进防抖 seq、不调决策模型、不进入未读队列**，日志 `[OnlyYou] Reply gate dropped non-@ group message (...)`。
 5. **群聊防抖窗口**：未被 @ 的群消息等待 `debounce_seconds`（默认 4s，clamp 0~30s）；等待期间同群出现更新消息则旧调用放弃、让新消息处理本轮。私聊与群聊共用 `_wait_for_quiet()` 的「每会话递增 seq + 静默窗口」实现，互不影响。
-6. **五维读空气**：调 `decision` 角色输出 `REPLY` / `IGNORE`。`mode=chat` 时解析模型 JSON；`mode=judge` 时把同一上下文作为 `state` 发给 Decisions API 的 `choice` 问题，按 REPLY 概率与 `threshold` 裁决。判定失败时退回「提到角色名或冲浪偏好」启发式。
+6. **五维读空气**：调 `decision` 角色输出 `REPLY` / `IGNORE`。`mode=chat` 时解析模型 JSON；`mode=judge` 时把同一上下文作为 `state` 发给 Decisions API 的 `choice` 问题，按 REPLY 概率与设置页 `decision_reply_threshold` 裁决。判定失败时退回「提到角色名或冲浪偏好」启发式。
 
 门闸预算 `_gate_pass_ts` 为内存态，重启或 `clear_gate_budget()`（按 UMO / 平台）清空；平台解绑时同步清理。
 
@@ -651,7 +651,7 @@ ToolSet**，也不触碰 MCP / 内置 / 子 Agent 工具。
 | :--- | :--- | :--- |
 | `schedule` | `roguelite_schedule_config` | 随机日程开关、心跳周期、微调配额/冷却、★L3 唤醒、GC 周期、紧急关键词、刷片分数线、连发窗口、冲击力表 |
 | `proactive` | `roguelite_schedule_config` | 闲逛搭话概率/冷却/日上限、人设话题占比、单目标主动冷却 / 日上限（v3.4）、未读补回开关/冷却/TTL/容量、翻群/联想/防复读预算 |
-| `atmosphere` | `atmosphere_config` | 接管群聊、群聊 / 私聊防抖秒数、概率门闸与每小时预算、读空气上下文轮数 |
+| `atmosphere` | `atmosphere_config` | 接管群聊、群聊 / 私聊防抖秒数、概率门闸与每小时预算、判断模型回复阈值、读空气上下文轮数 |
 | `memory` | `memory_and_context_config` | 分级记忆开关、滑窗/提炼/注入预算、单条记忆字数上限、T1 上限与 TTL、召回池与分层配额、去重/替代/强化/晋升阈值、RAG 三权重 |
 | `relationship` | `relationship_config` | L1→L2 自动晋升阈值、好感冷却/日上限/单次增益/减速门槛、群备注与曾用名上限、AI 只读画像开关与提炼阈值（v3.4） |
 | `surfing` | `surfing_config` | B站 Cookie、抖音解析接口、聊天视频链接自动看片、直发视频 / 分享附带封面、允许群聊分享、记入记忆最低评分、分享评分 / 冷却、抓取条数、HTTP 超时、热评数、看片兜底分、冲浪历史保留上限 |
