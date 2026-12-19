@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -86,6 +87,117 @@ class TestFrontendSyntax(unittest.TestCase):
         ) as handle:
             css = handle.read()
         assert ".settings-savebar" not in css
+
+    def test_settings_search_filters_without_reloading_page(self):
+        """搜索输入只局部重绘字段，不能调用 render / 重新加载设置或重建输入框。"""
+        with open(
+            os.path.join(CONSOLE_DIR, "page-settings.js"), "r", encoding="utf-8"
+        ) as handle:
+            source = handle.read()
+        assert "function refreshSearchResults(container)" in source
+        assert 'main.innerHTML = sectionHtml();' in source
+        assert 'S.search = target.value || "";\n        render(container, app);' not in source
+
+    @unittest.skipUnless(NODE, "node is not installed; skipping settings search behaviour check")
+    def test_settings_search_keeps_focus_and_unsaved_edits(self):
+        """用轻量 DOM 桩执行 page-settings.js：搜索不请求后端、不丢草稿、保留搜索框。"""
+        harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const src = fs.readFileSync(process.argv[2], "utf8");
+const data = {
+  sections: [
+    {
+      id: "schedule",
+      title: "运行节奏",
+      icon: "calendar",
+      description: "desc",
+      fields: [
+        { key: "cat_setting", label: "猫猫设置", hint: "猫猫说明", type: "int", value: 1, default: 1, advanced: false },
+        { key: "dog_setting", label: "狗狗设置", hint: "狗狗说明", type: "int", value: 2, default: 2, advanced: false },
+        { key: "adv_setting", label: "高级设置", hint: "隐藏项", type: "int", value: 3, default: 3, advanced: true }
+      ]
+    }
+  ]
+};
+let apiGetCalls = 0;
+const app = {
+  async apiGet(path) {
+    apiGetCalls += 1;
+    if (path !== "settings/get") throw new Error("unexpected apiGet " + path);
+    return JSON.parse(JSON.stringify(data));
+  },
+  async apiPost() { return {}; },
+  async confirm() { return false; },
+  toast() {},
+  _renderTopbarIcons() {},
+  consumeSettingsSection() { return ""; }
+};
+const mainEl = { innerHTML: "" };
+const container = {
+  innerHTML: "",
+  querySelector(sel) { return sel === ".settings-main" ? mainEl : null; },
+  querySelectorAll() { return []; },
+  closest() { return null; }
+};
+const sandbox = {
+  console,
+  setTimeout,
+  clearTimeout,
+  document: { createElement() { return { innerHTML: "", querySelector() { return null; }, firstChild: null }; } },
+  window: {}
+};
+sandbox.window = sandbox;
+sandbox.window.OY_ESC = function (s) { return String(s == null ? "" : s); };
+sandbox.window.icon = function () { return ""; };
+vm.createContext(sandbox);
+vm.runInContext(src, sandbox);
+(async () => {
+  const page = sandbox.window.OY_PAGES.settings;
+  await page.render(container, app);
+  if (apiGetCalls !== 1) throw new Error("initial apiGetCalls=" + apiGetCalls);
+  // 先改一个字段但未保存
+  container.oninput({
+    target: {
+      getAttribute(name) {
+        if (name === "data-key") return "cat_setting";
+        if (name === "data-section") return "schedule";
+        return null;
+      },
+      type: "number",
+      value: "9"
+    }
+  });
+  // 输入搜索词
+  const searchInput = {
+    type: "search",
+    value: "猫猫",
+    getAttribute(name) { return name === "data-role" ? "settings-search" : null; }
+  };
+  container.oninput({ target: searchInput });
+  if (apiGetCalls !== 1) throw new Error("search reloaded data: apiGetCalls=" + apiGetCalls);
+  if (container.innerHTML.indexOf("加载运行配置") >= 0) throw new Error("search replaced container with loading state");
+  if (mainEl.innerHTML.indexOf("猫猫设置") < 0) throw new Error("filtered result missing cat field");
+  if (mainEl.innerHTML.indexOf("狗狗设置") >= 0) throw new Error("filtered result still has dog field");
+  if (!mainEl.innerHTML.includes('value="9"')) throw new Error("unsaved draft lost");
+  if (searchInput.value !== "猫猫") throw new Error("search input value changed");
+  process.stdout.write("SETTINGS_SEARCH_OK");
+})().catch((err) => { console.error(String((err && err.stack) || err)); process.exit(1); });
+"""
+        fd, path = tempfile.mkstemp(suffix=".js")
+        try:
+            os.write(fd, harness.encode("utf-8"))
+            os.close(fd)
+            result = subprocess.run(
+                [NODE, path, os.path.join(CONSOLE_DIR, "page-settings.js")],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        finally:
+            os.unlink(path)
+        assert result.returncode == 0, result.stderr
+        assert "SETTINGS_SEARCH_OK" in result.stdout, result.stdout
 
     def test_relations_platform_options_only_use_current_soul_bindings(self):
         """用户详情的平台下拉不能列出当前角色未绑定的机器人接口。"""

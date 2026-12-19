@@ -548,6 +548,21 @@
     );
   }
 
+  /**
+   * 搜索词变化时只局部重绘分组内容，不重新加载设置、不重建搜索框。
+   *
+   * 旧实现会在 input 事件里调用 render()，导致：
+   * - 输入一个字符后搜索框被 innerHTML 替换掉并失去焦点，连续输入不可用；
+   * - 每次输入都请求 settings/get 并重置 S.values，未保存修改被丢弃；
+   * - 中文输入法组合输入被重绘打断。
+   */
+  function refreshSearchResults(container) {
+    if (!container || !container.querySelector) return;
+    var main = container.querySelector(".settings-main");
+    if (!main) return;
+    main.innerHTML = sectionHtml();
+  }
+
   function buildHtml() {
     var sections = (S.data && S.data.sections) || [];
     var html = "";
@@ -633,16 +648,7 @@
       if (!target) return;
       if (target.getAttribute("data-role") === "settings-search") {
         S.search = target.value || "";
-        render(container, app);
-        var search = container.querySelector('[data-role="settings-search"]');
-        if (search) {
-          search.focus();
-          try {
-            search.setSelectionRange(S.search.length, S.search.length);
-          } catch (err) {
-            /* ignore */
-          }
-        }
+        refreshSearchResults(container);
         return;
       }
       var key = target.getAttribute("data-key");
