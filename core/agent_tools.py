@@ -828,16 +828,28 @@ class AgentToolKit:
             type_value = "episode"
         imp = _as_int(importance, 6, 1, 8)
         keyword_text = _clean(keywords, 120)
+        umo_text = str(context.get("umo") or "").strip()
+        parts = umo_text.split(":", 2)
+        in_group = (
+            len(parts) >= 2 and "group" in parts[1].strip().lower()
+        )
+        uid_text = str(context.get("global_uid") or "").strip()
+        if umo_text and umo_text != "default_umo":
+            from_scope = "group" if in_group else "private"
+        else:
+            from_scope = "private" if uid_text else "public_safe"
         try:
             memory_id = await manager.add_memory(
                 soul_id=_soul_id(soul),
                 content=text,
                 keywords=keyword_text,
                 importance=imp,
-                user_id=str(context.get("global_uid") or "") or None,
+                user_id=uid_text or None,
                 user_tier=int(context.get("user_tier") or 1),
                 memory_tier=2,
                 memory_type=type_value,
+                visibility=from_scope,
+                source_umo=umo_text if umo_text != "default_umo" else "",
             )
         except Exception as exc:  # noqa: BLE001 - memory writes never break a reply
             logger.warning(f"[OnlyYou] tool save_memory failed: {exc}")

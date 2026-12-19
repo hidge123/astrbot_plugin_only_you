@@ -7105,3 +7105,147 @@ html.dark .confirm-root .overlay-backdrop {
     width: 100px;
   }
 }
+
+/* ==================== AI 印象画像（只读卡片） ==================== */
+.rel-portrait-card {
+  margin-top: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-2);
+}
+
+.rel-portrait-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.rel-portrait-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.rel-portrait-title .oy-icon {
+  flex: 0 0 auto;
+  color: var(--primary);
+}
+
+.rel-portrait-badge {
+  padding: 1px 7px;
+  border: 1px solid var(--primary-ring);
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.6;
+}
+
+.rel-portrait-clear {
+  flex: 0 0 auto;
+}
+
+.rel-portrait-clear:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.rel-portrait-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+
+.rel-portrait-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.rel-portrait-field.is-full {
+  grid-column: 1 / -1;
+}
+
+.rel-portrait-label {
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.rel-portrait-value {
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.rel-portrait-field.is-empty .rel-portrait-value {
+  color: var(--text-3);
+}
+
+.rel-portrait-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rel-portrait-tag {
+  border-color: var(--primary-soft);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.rel-portrait-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.rel-portrait-meta .oy-icon {
+  flex: 0 0 auto;
+}
+
+.rel-portrait-empty {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 10px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.rel-portrait-empty .oy-icon {
+  flex: 0 0 auto;
+  margin-top: 1px;
+}
+
+@media (max-width: 640px) {
+  .rel-portrait-grid {
+    grid-template-columns: 1fr;
+  }
+}

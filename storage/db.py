@@ -11,6 +11,17 @@ try:
 except ImportError:
     aiosqlite = None
 
+try:  # pragma: no cover - AstrBot runtime dependency only
+    from astrbot.api import logger
+except ImportError:  # pragma: no cover - offline test fallback
+    import logging
+
+    logger = logging.getLogger("onlyyou.db")
+
+
+#: One-shot migration flag for conservative memory visibility backfill.
+MEMORY_VISIBILITY_MIGRATED_KEY = "memory_visibility_migrated_v1"
+
 
 class DatabaseManager:
     """Async SQLite manager for memories, souls, daily schedules, and user relations."""
@@ -54,7 +65,9 @@ class DatabaseManager:
                 embedding_json TEXT NOT NULL DEFAULT '',
                 superseded_by INTEGER DEFAULT NULL,
                 last_reinforced_at INTEGER NOT NULL DEFAULT 0,
-                tier1_since INTEGER NOT NULL DEFAULT 0
+                tier1_since INTEGER NOT NULL DEFAULT 0,
+                visibility TEXT NOT NULL DEFAULT 'private',
+                source_umo TEXT NOT NULL DEFAULT ''
             );
             """
         )
@@ -170,6 +183,7 @@ class DatabaseManager:
                 nickname TEXT NOT NULL DEFAULT '',
                 attitude TEXT NOT NULL DEFAULT '',
                 proactive_enabled INTEGER NOT NULL DEFAULT 1,
+                tier_locked INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (soul_id, global_uid)
             );
@@ -185,6 +199,12 @@ class DatabaseManager:
                     "ALTER TABLE user_relations ADD COLUMN proactive_enabled "
                     "INTEGER NOT NULL DEFAULT 1;"
                 )
+            # v3.4: manual tier lock flag (Pages / explicit command edits).
+            if "tier_locked" not in column_names:
+                await self.execute(
+                    "ALTER TABLE user_relations ADD COLUMN tier_locked "
+                    "INTEGER NOT NULL DEFAULT 0;"
+                )
         except Exception:
             pass
         await self.execute(
@@ -194,6 +214,23 @@ class DatabaseManager:
         await self.execute(
             "CREATE INDEX IF NOT EXISTS idx_user_relations_uid "
             "ON user_relations(global_uid);"
+        )
+
+        # 4c. v3.4: per-Soul read-only AI portraits (user / group). Strictly
+        #     isolated from the manually edited `users` / `group_profiles` data.
+        await self.execute(
+            """
+            CREATE TABLE IF NOT EXISTS portraits (
+                soul_id TEXT NOT NULL,
+                target_type TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                portrait_json TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 1,
+                sample_count INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (soul_id, target_type, target_id)
+            );
+            """
         )
 
         # 5. UMO -> Soul ID explicit routing bindings table (for WebUI Console Module 1)
@@ -219,6 +256,9 @@ class DatabaseManager:
             );
             """
         )
+        # One-shot conservative backfill of old memory visibility (flag in
+        # plugin_settings; runs after the KV table exists).
+        await self._migrate_memory_visibility_once()
 
         # 7. Surfing video history pool (for WebUI Console Module 5)
         await self.execute(
@@ -382,6 +422,16 @@ class DatabaseManager:
         await self._ensure_column(
             "memories", "tier1_since", "tier1_since INTEGER NOT NULL DEFAULT 0", columns
         )
+        # v3.4: audience visibility + origin session UMO.
+        await self._ensure_column(
+            "memories",
+            "visibility",
+            "visibility TEXT NOT NULL DEFAULT 'private'",
+            columns,
+        )
+        await self._ensure_column(
+            "memories", "source_umo", "source_umo TEXT NOT NULL DEFAULT ''", columns
+        )
         await self.execute(
             "CREATE INDEX IF NOT EXISTS idx_memories_active "
             "ON memories(soul_id, superseded_by);"
@@ -389,6 +439,39 @@ class DatabaseManager:
         await self.execute(
             "CREATE INDEX IF NOT EXISTS idx_memories_type ON memories(memory_type);"
         )
+        await self.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_visibility "
+            "ON memories(soul_id, visibility);"
+        )
+
+    async def _migrate_memory_visibility_once(self) -> None:
+        """Conservative one-shot backfill of legacy memory visibility.
+
+        Rows already tied to a user stay ``private`` (never leak into groups or
+        Qzone); rows with an empty ``user_id`` are the character's own daily
+        notes and become ``public_safe``. Idempotent via
+        ``plugin_settings["memory_visibility_migrated_v1"]``.
+        """
+        try:
+            already = bool(await self.get_setting(MEMORY_VISIBILITY_MIGRATED_KEY, False))
+        except Exception:
+            already = False
+        if already:
+            return
+        try:
+            await self.execute(
+                "UPDATE memories SET visibility = 'public_safe' "
+                "WHERE (user_id IS NULL OR TRIM(user_id) = '') "
+                "AND (visibility IS NULL OR visibility = '' OR visibility = 'private');"
+            )
+            await self.execute(
+                "UPDATE memories SET visibility = 'private' "
+                "WHERE (visibility IS NULL OR TRIM(visibility) = '') "
+                "AND user_id IS NOT NULL AND TRIM(user_id) <> '';"
+            )
+            await self.set_setting(MEMORY_VISIBILITY_MIGRATED_KEY, True)
+        except Exception as exc:  # noqa: BLE001 - retry on next startup
+            logger.warning(f"[OnlyYou] memory visibility migration failed: {exc}")
 
     async def _ensure_surfing_columns(self) -> None:
         """v2.14 幂等迁移 ``surfing_history`` 的看片细节字段。

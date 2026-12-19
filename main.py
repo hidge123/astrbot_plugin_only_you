@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import json
 import os
 import random
 import re
@@ -679,6 +680,854 @@ def _umo_in_platform_scope(
     return True
 
 
+# ==========================================================================
+# v3.4 Route-then-Write proactive-target helpers
+#
+# Every helper here is module-level on purpose: the offline test-suite binds
+# only a subset of ``OnlyYouPlugin`` methods onto lightweight fakes, so new
+# shared logic must not depend on newly-added *bound* instance methods.
+# ==========================================================================
+_SCENE_ANCHOR_PRIVATE_FALLBACK = "[当前场合：一对一私聊 · 对方是 {canonical_name}]"
+_SCENE_ANCHOR_GROUP_FALLBACK = (
+    "[当前场合：多人公开群聊「{group_name}」]"
+    "（多人可见，兼顾群内氛围，不要主动点名或影射不在当前会话/话题中的人，"
+    "严禁复述与他人的私聊内容）"
+)
+_PUBLIC_TARGET_RETENTION_SECONDS = 7 * 24 * 60 * 60
+_ACTIVE_GROUP_WINDOW_SECONDS = 7 * 24 * 60 * 60
+
+
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+def _template_constant(name: str, default: str = "") -> str:
+    """Lazy read of a prompt template constant (tolerant of partial deployments)."""
+    try:
+        from .prompts import templates as _templates
+
+        value = getattr(_templates, name, "")
+        return str(value) if value else default
+    except Exception:  # noqa: BLE001 - templates must never break scheduling
+        return default
+
+
+def _safe_format_prompt(template: Any, fields: dict[str, Any]) -> str:
+    """``str.format`` that degrades to blank placeholders instead of raising."""
+    text = str(template or "")
+    if not text:
+        return ""
+    try:
+        return text.format(**fields)
+    except (KeyError, IndexError, ValueError):
+        class _Blank(dict):
+            def __missing__(self, key: str) -> str:
+                return ""
+
+        try:
+            return text.format_map(_Blank(fields))
+        except Exception:  # noqa: BLE001 - malformed template
+            return text
+
+
+def _build_private_scene_anchor(canonical_name: str) -> str:
+    name = str(canonical_name or "").strip() or "对方"
+    template = _template_constant(
+        "SCENE_ANCHOR_PRIVATE_PROMPT", _SCENE_ANCHOR_PRIVATE_FALLBACK
+    )
+    anchor = _safe_format_prompt(
+        template,
+        {
+            "canonical_name": name,
+            "display_name": name,
+            "user_name": name,
+            "name": name,
+        },
+    ).strip()
+    if "当前场合" not in anchor:
+        anchor = _SCENE_ANCHOR_PRIVATE_FALLBACK.format(canonical_name=name)
+    return anchor
+
+
+def _parse_proactive_chat_output(raw: Any) -> str:
+    """Parse a surf-share proactive reply (JSON ``{"message": ...}`` or raw text)."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    candidate = text
+    if candidate.startswith("```"):
+        candidate = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", candidate)
+        if candidate.endswith("```"):
+            candidate = candidate[:-3]
+        candidate = candidate.strip()
+    if candidate.startswith("{"):
+        try:
+            data = json.loads(candidate)
+        except (TypeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            message = str(data.get("message") or "").strip()
+            message = message.strip("\"'“”「」")
+            return message[:120]
+        # Malformed JSON-looking output must not be sent verbatim.
+        return ""
+    return text.strip().strip("\"'“”「」")[:120]
+
+
+def _build_group_scene_anchor(group_name: str) -> str:
+    name = str(group_name or "").strip() or "群聊"
+    template = _template_constant(
+        "SCENE_ANCHOR_GROUP_PROMPT", _SCENE_ANCHOR_GROUP_FALLBACK
+    )
+    anchor = _safe_format_prompt(
+        template,
+        {
+            "group_name": name,
+            "group_display_name": name,
+            "group": name,
+            "display_name": name,
+            "name": name,
+        },
+    ).strip()
+    if "当前场合" not in anchor:
+        anchor = _SCENE_ANCHOR_GROUP_FALLBACK.format(group_name=name)
+    return anchor
+
+
+def _format_portrait_block(portrait_manager: Any, target_type: str, portrait: Any) -> str:
+    """Render one portrait via :class:`PortraitManager` (empty when unavailable)."""
+    if portrait_manager is None or not portrait:
+        return ""
+    method_name = "format_group_block" if target_type == "group" else "format_user_block"
+    formatter = getattr(portrait_manager, method_name, None)
+    text = ""
+    if callable(formatter):
+        try:
+            if target_type == "user":
+                try:
+                    text = str(formatter(portrait, public_only=False) or "")
+                except TypeError:
+                    text = str(formatter(portrait) or "")
+            else:
+                text = str(formatter(portrait) or "")
+        except Exception as exc:  # noqa: BLE001 - portrait formatting is optional
+            logger.debug(f"[OnlyYou] format portrait failed: {exc}")
+            text = ""
+    if not text and isinstance(portrait, dict):
+        fields = portrait.get("fields")
+        if isinstance(fields, dict):
+            lines = [
+                f"- {label}：{value}"
+                for label, value in fields.items()
+                if str(value or "").strip()
+            ]
+            text = "\n".join(lines)
+    if not text:
+        return ""
+    # ``PortraitManager.format_*_block`` already wraps the block in the
+    # read-only injection template; only the dict fallback needs a header.
+    if callable(formatter) and text and not text.lstrip().startswith("["):
+        header = (
+            "[当前群聊的只读 AI 印象画像]"
+            if target_type == "group"
+            else "[当前对话对象的只读 AI 印象画像]"
+        )
+        text = f"{header}\n{text}"
+    return text
+
+
+def _is_group_umo_text(umo: Any) -> bool:
+    parts = str(umo or "").strip().split(":", 2)
+    if len(parts) < 2:
+        return False
+    return "group" in parts[1].strip().lower()
+
+
+def _known_l3_uid_for_umo(plugin: Any, umo: str) -> str:
+    known = getattr(plugin, "_known_l3_umos", None)
+    if isinstance(known, dict):
+        for uid, value in known.items():
+            if str(value or "") == umo:
+                return str(uid or "")
+    return ""
+
+
+def _private_uid_from_umo(plugin: Any, umo: str) -> str:
+    uid = _known_l3_uid_for_umo(plugin, umo)
+    if uid:
+        return uid
+    parts = str(umo or "").strip().split(":", 2)
+    if len(parts) >= 3:
+        session = parts[2].strip()
+        if session and "!" not in session and ":" not in session:
+            return session
+    return ""
+
+
+def _obj_value(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _profile_tier_value(profile: Any) -> int:
+    tier = _obj_value(profile, "tier", 0)
+    if hasattr(tier, "value"):
+        tier = tier.value
+    try:
+        return int(tier)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _profile_matches_private(profile: Any, uid: str, umo: str) -> bool:
+    candidates = {str(uid or "").strip()}
+    parts = str(umo or "").split(":", 2)
+    if len(parts) >= 3 and parts[2].strip():
+        candidates.add(parts[2].strip())
+    candidates.discard("")
+    if not candidates:
+        return False
+    global_uid = str(_obj_value(profile, "global_uid", "") or "")
+    if global_uid in candidates:
+        return True
+    if any(global_uid.endswith(":" + item) for item in candidates):
+        return True
+    for raw in list(_obj_value(profile, "platform_ids", []) or []):
+        text = str(raw or "")
+        if not text:
+            continue
+        if text in candidates:
+            return True
+        if text.split(":")[-1] in candidates:
+            return True
+    return False
+
+
+async def _lookup_user_profile(plugin: Any, soul: Any, uid: str, umo: str = "") -> Any:
+    manager = getattr(plugin, "user_relation", None)
+    if manager is None or not uid:
+        return None
+    soul_id = str(getattr(soul, "soul_id", "") or "")
+    getter = getattr(manager, "get_user", None)
+    if callable(getter):
+        try:
+            if soul_id:
+                try:
+                    profile = getter(uid, soul_id=soul_id)
+                except TypeError:
+                    profile = getter(uid)
+            else:
+                profile = getter(uid)
+            profile = await _maybe_await(profile)
+            if profile is not None:
+                return profile
+        except Exception as exc:  # noqa: BLE001 - lookup is best effort
+            logger.debug(f"[OnlyYou] get_user failed: {exc}")
+    lister = getattr(manager, "list_users", None)
+    if callable(lister):
+        try:
+            if soul_id:
+                try:
+                    users = lister(soul_id=soul_id)
+                except TypeError:
+                    users = lister()
+            else:
+                users = lister()
+            users = await _maybe_await(users)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[OnlyYou] list_users failed: {exc}")
+            return None
+        for profile in users or []:
+            if _profile_matches_private(profile, uid, umo):
+                return profile
+    return None
+
+
+async def _get_group_profile(plugin: Any, umo: str) -> Any:
+    manager = getattr(plugin, "user_relation", None)
+    getter = getattr(manager, "get_group", None) if manager is not None else None
+    if not callable(getter):
+        return None
+    try:
+        return await _maybe_await(getter(umo))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"[OnlyYou] get_group failed: {exc}")
+        return None
+
+
+async def _list_group_profiles(plugin: Any, soul: Any) -> list[Any]:
+    manager = getattr(plugin, "user_relation", None)
+    lister = getattr(manager, "list_groups", None) if manager is not None else None
+    if not callable(lister):
+        return []
+    soul_id = str(getattr(soul, "soul_id", "") or "")
+    try:
+        try:
+            result = lister(soul_id) if soul_id else lister()
+        except TypeError:
+            result = lister()
+        result = await _maybe_await(result)
+    except Exception as exc:  # noqa: BLE001 - never block proactive routing
+        logger.debug(f"[OnlyYou] list_groups failed: {exc}")
+        return []
+    return list(result or [])
+
+
+def _collect_private_umos(plugin: Any) -> list[str]:
+    umos: list[str] = []
+
+    def _add(value: Any) -> None:
+        text = str(value or "").strip()
+        if not text or text == "default_umo" or _is_group_umo_text(text):
+            return
+        if text not in umos:
+            umos.append(text)
+
+    known = getattr(plugin, "_known_l3_umos", None)
+    if isinstance(known, dict):
+        for value in known.values():
+            _add(value)
+    session_buffer = getattr(plugin, "session_buffer", None)
+    lister = getattr(session_buffer, "list_window_umos", None)
+    if callable(lister):
+        try:
+            for value in lister() or []:
+                _add(value)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[OnlyYou] list_window_umos failed: {exc}")
+    return umos
+
+
+def _derive_group_display_name(umo: str) -> str:
+    parts = str(umo or "").split(":", 2)
+    if len(parts) >= 3 and parts[2].strip():
+        return f"群聊 {parts[2].split('!')[0].strip()}"
+    return "群聊"
+
+
+async def _user_target_proactive_allowed(
+    plugin: Any, soul: Any, uid: str, profile: Any = None
+) -> bool:
+    checker = getattr(plugin, "_user_proactive_enabled", None)
+    if callable(checker):
+        try:
+            return bool(await _maybe_await(checker(soul, uid)))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[OnlyYou] user proactive check failed: {exc}")
+    allowed = getattr(plugin, "_proactive_target_allowed", None)
+    if callable(allowed):
+        try:
+            return bool(await _maybe_await(allowed(soul, "", uid)))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[OnlyYou] proactive target check failed: {exc}")
+    if profile is not None:
+        return bool(_obj_value(profile, "proactive_enabled", True))
+    return True
+
+
+async def _group_target_proactive_allowed(
+    plugin: Any, umo: str, profile: Any = None
+) -> bool:
+    if profile is not None:
+        return bool(_obj_value(profile, "proactive_enabled", True))
+    checker = getattr(plugin, "_group_proactive_enabled", None)
+    if callable(checker):
+        try:
+            return bool(await _maybe_await(checker(umo)))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[OnlyYou] group proactive check failed: {exc}")
+    return True
+
+
+def _target_last_ts(plugin: Any, soul_id: str, target_umo: str) -> float:
+    mapping = getattr(plugin, "_proactive_target_last_ts", None)
+    if not isinstance(mapping, dict):
+        return 0.0
+    payload = mapping.get(str(soul_id or ""))
+    if not isinstance(payload, dict):
+        return 0.0
+    try:
+        return max(0.0, float(payload.get(target_umo, 0.0) or 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _target_daily_count(plugin: Any, soul_id: str, target_umo: str, day: str) -> int:
+    mapping = getattr(plugin, "_proactive_target_daily_counts", None)
+    if not isinstance(mapping, dict):
+        return 0
+    payload = mapping.get(str(soul_id or ""))
+    if not isinstance(payload, dict):
+        return 0
+    entry = payload.get(target_umo)
+    if not isinstance(entry, dict):
+        return 0
+    if str(entry.get("date") or "") != day:
+        return 0
+    try:
+        return max(0, int(entry.get("count") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _target_limits_allow(
+    plugin: Any, soul_id: str, target_umo: str, now: float
+) -> bool:
+    cooldown_minutes = _plugin_runtime_int(
+        plugin, "proactive_target_cooldown_minutes", 180
+    )
+    cooldown_seconds = max(0, cooldown_minutes) * 60
+    last_ts = _target_last_ts(plugin, soul_id, target_umo)
+    if cooldown_seconds > 0 and last_ts > 0 and (now - last_ts) < cooldown_seconds:
+        return False
+    daily_max = max(0, _plugin_runtime_int(plugin, "proactive_target_daily_max", 2))
+    if daily_max > 0:
+        day = datetime.now().strftime("%Y-%m-%d")
+        if _target_daily_count(plugin, soul_id, target_umo, day) >= daily_max:
+            return False
+    return True
+
+
+def _default_topic_terms(text: str) -> list[str]:
+    raw = str(text or "")
+    terms: list[str] = []
+    for token in re.split(
+        r"[\s,，。！？!?、/|:：;；\-—~～()（）\[\]【】\"'“”‘’]+", raw
+    ):
+        token = token.strip()
+        if len(token) >= 2 and token not in terms:
+            terms.append(token)
+    return terms[:20]
+
+
+def _review_topic_terms(plugin: Any, review: Any) -> list[str]:
+    video = getattr(review, "video", None)
+    if video is None:
+        return []
+    tokenizer = getattr(plugin, "_topic_terms", None)
+
+    def _terms(text: str) -> list[str]:
+        if callable(tokenizer):
+            try:
+                return list(tokenizer(text) or [])
+            except Exception:  # noqa: BLE001
+                pass
+        return _default_topic_terms(text)
+
+    terms: list[str] = []
+    for tag in list(getattr(video, "tags", []) or [])[:6]:
+        terms.extend(_terms(str(tag)))
+    terms.extend(_terms(str(getattr(video, "title", "") or "")))
+    matched = str(getattr(video, "matched_preference", "") or "")
+    if matched:
+        terms.extend(_terms(matched))
+    unique: list[str] = []
+    for term in terms:
+        if term and term not in unique:
+            unique.append(term)
+    return unique[:12]
+
+
+async def _collect_eligible_proactive_targets(
+    plugin: Any,
+    soul: Any,
+    *,
+    allowed_platforms: Any = None,
+    blocked_platforms: Any = None,
+    allow_groups: bool = True,
+    review: Any = None,
+) -> list[dict[str, Any]]:
+    """Build the eligible proactive-target pool (Route-then-Write, v3.4).
+
+    A target must be: inside the Soul's bound platform scope, proactive-enabled,
+    an L2/L3 private chat (recently active) or an active group, allowed by the
+    per-target cooldown + per-target daily cap. No fallback target is ever added.
+    """
+    soul_id = str(getattr(soul, "soul_id", "") or "")
+    now = time.time()
+    candidates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for umo in _collect_private_umos(plugin):
+        if umo in seen:
+            continue
+        if not _umo_in_platform_scope(
+            umo,
+            allowed_platforms=allowed_platforms,
+            blocked_platforms=blocked_platforms,
+        ):
+            continue
+        uid = _private_uid_from_umo(plugin, umo)
+        if not uid:
+            continue
+        known_l3_uid = _known_l3_uid_for_umo(plugin, umo)
+        profile = await _lookup_user_profile(plugin, soul, uid, umo)
+        # The per-Soul relation profile is authoritative (admins can downgrade a
+        # former ★L3); the known-L3 cache is only used when no profile is found.
+        tier = (
+            _profile_tier_value(profile)
+            if profile is not None
+            else (3 if known_l3_uid else 0)
+        )
+        if tier < 2:
+            continue
+        # v3.4: memories / portraits are keyed by the canonical global_uid
+        # (e.g. "qq:1001"), not the native session id parsed from the UMO.
+        canonical_uid = ""
+        if profile is not None:
+            canonical_uid = str(_obj_value(profile, "global_uid", "") or "").strip()
+        canonical_uid = canonical_uid or known_l3_uid or uid
+        if not await _user_target_proactive_allowed(
+            plugin, soul, canonical_uid, profile
+        ):
+            continue
+        display = ""
+        if profile is not None:
+            display = str(
+                _obj_value(profile, "canonical_name", "")
+                or _obj_value(profile, "display_name", "")
+                or ""
+            ).strip()
+        display = display or uid
+        seen.add(umo)
+        candidates.append(
+            {
+                "umo": umo,
+                "is_group": False,
+                "user_uid": canonical_uid,
+                "tier": tier,
+                "display_name": display,
+                "canonical_name": display,
+                "overlap": 0,
+                "profile": profile,
+            }
+        )
+
+    if allow_groups:
+        group_umos: list[str] = []
+        groups_map: dict[str, Any] = {}
+        for group in await _list_group_profiles(plugin, soul):
+            group_umo = str(_obj_value(group, "umo", "") or "").strip()
+            if not group_umo:
+                continue
+            groups_map[group_umo] = group
+            if group_umo not in group_umos:
+                group_umos.append(group_umo)
+        known_groups = getattr(plugin, "_known_group_umos", None)
+        if isinstance(known_groups, (set, list, tuple)):
+            for value in known_groups:
+                text = str(value or "").strip()
+                if text and text != "default_umo" and text not in group_umos:
+                    group_umos.append(text)
+        for umo in group_umos:
+            if umo in seen or not _is_group_umo_text(umo):
+                continue
+            if not _umo_in_platform_scope(
+                umo,
+                allowed_platforms=allowed_platforms,
+                blocked_platforms=blocked_platforms,
+            ):
+                continue
+            profile = groups_map.get(umo)
+            if profile is None:
+                profile = await _get_group_profile(plugin, umo)
+            if not await _group_target_proactive_allowed(plugin, umo, profile):
+                continue
+            if profile is not None:
+                try:
+                    last_active = int(_obj_value(profile, "last_active_at", 0) or 0)
+                except (TypeError, ValueError):
+                    last_active = 0
+                if last_active and (now - last_active) > _ACTIVE_GROUP_WINDOW_SECONDS:
+                    continue
+            display = str(_obj_value(profile, "display_name", "") or "").strip()
+            display = display or _derive_group_display_name(umo)
+            seen.add(umo)
+            candidates.append(
+                {
+                    "umo": umo,
+                    "is_group": True,
+                    "user_uid": "",
+                    "tier": 0,
+                    "display_name": display,
+                    "canonical_name": display,
+                    "overlap": 0,
+                    "profile": profile,
+                }
+            )
+
+    eligible = [
+        candidate
+        for candidate in candidates
+        if _target_limits_allow(plugin, soul_id, candidate["umo"], now)
+    ]
+    if not eligible:
+        return []
+
+    if review is not None:
+        video_terms = _review_topic_terms(plugin, review)
+        if video_terms:
+            session_buffer = getattr(plugin, "session_buffer", None)
+            for candidate in eligible:
+                if not candidate.get("is_group"):
+                    continue
+                window_text = ""
+                getter = getattr(session_buffer, "get_window_contents", None)
+                if callable(getter):
+                    try:
+                        window_text = " ".join(
+                            str(item or "")
+                            for item in (getter(candidate["umo"]) or [])
+                        )
+                    except Exception:  # noqa: BLE001
+                        window_text = ""
+                candidate["overlap"] = sum(
+                    1 for term in video_terms if term and term in window_text
+                )
+    return eligible
+
+
+async def _select_proactive_target(
+    plugin: Any,
+    soul: Any,
+    *,
+    allowed_platforms: Any = None,
+    blocked_platforms: Any = None,
+    allow_groups: bool = True,
+    review: Any = None,
+) -> Optional[dict[str, Any]]:
+    """Pick the least-recently-contacted eligible target (LRU rotation)."""
+    candidates = await _collect_eligible_proactive_targets(
+        plugin,
+        soul,
+        allowed_platforms=allowed_platforms,
+        blocked_platforms=blocked_platforms,
+        allow_groups=allow_groups,
+        review=review,
+    )
+    if not candidates:
+        return None
+    soul_id = str(getattr(soul, "soul_id", "") or "")
+    for candidate in candidates:
+        candidate["last_ts"] = _target_last_ts(plugin, soul_id, candidate["umo"])
+    return min(
+        candidates,
+        key=lambda item: (
+            float(item.get("last_ts") or 0.0),
+            -int(item.get("overlap") or 0),
+            str(item.get("umo") or ""),
+        ),
+    )
+
+
+async def _resolve_proactive_target_info(
+    plugin: Any, soul: Any, umo: Any
+) -> dict[str, Any]:
+    """Describe one concrete target UMO (scene anchor / portrait metadata)."""
+    clean = str(umo or "").strip()
+    is_group = _is_group_umo_text(clean)
+    if is_group:
+        profile = await _get_group_profile(plugin, clean)
+        display = str(_obj_value(profile, "display_name", "") or "").strip()
+        display = display or _derive_group_display_name(clean)
+        return {
+            "umo": clean,
+            "is_group": True,
+            "user_uid": "",
+            "tier": 0,
+            "display_name": display,
+            "canonical_name": display,
+            "profile": profile,
+        }
+    uid = _private_uid_from_umo(plugin, clean)
+    profile = await _lookup_user_profile(plugin, soul, uid, clean) if uid else None
+    known_l3 = bool(_known_l3_uid_for_umo(plugin, clean))
+    canonical_uid = ""
+    if profile is not None:
+        canonical_uid = str(_obj_value(profile, "global_uid", "") or "").strip()
+    canonical_uid = canonical_uid or uid
+    tier = (
+        _profile_tier_value(profile)
+        if profile is not None
+        else (3 if known_l3 else 0)
+    )
+    display = ""
+    if profile is not None:
+        display = str(
+            _obj_value(profile, "canonical_name", "")
+            or _obj_value(profile, "display_name", "")
+            or ""
+        ).strip()
+    display = display or canonical_uid or clean
+    return {
+        "umo": clean,
+        "is_group": False,
+        "user_uid": canonical_uid,
+        "tier": tier,
+        "display_name": display,
+        "canonical_name": display,
+        "profile": profile,
+    }
+
+
+async def _build_target_scene_context(
+    plugin: Any, soul: Any, target: dict[str, Any]
+) -> tuple[str, str]:
+    """Return ``(scene_anchor, portrait_block)`` for the already-selected target."""
+    is_group = bool(target.get("is_group"))
+    if is_group:
+        scene_anchor = _build_group_scene_anchor(
+            str(target.get("display_name") or target.get("umo") or "")
+        )
+        target_type = "group"
+        target_id = str(target.get("umo") or "")
+    else:
+        display = str(
+            target.get("canonical_name")
+            or target.get("display_name")
+            or target.get("user_uid")
+            or ""
+        )
+        scene_anchor = _build_private_scene_anchor(display)
+        target_type = "user"
+        target_id = str(target.get("user_uid") or "")
+    portrait_block = ""
+    portrait_manager = getattr(plugin, "portrait_manager", None)
+    if portrait_manager is not None and target_id:
+        getter = getattr(portrait_manager, "get", None)
+        if callable(getter):
+            soul_id = str(getattr(soul, "soul_id", "") or "")
+            try:
+                portrait = await _maybe_await(
+                    getter(soul_id, target_type, target_id)
+                )
+            except Exception as exc:  # noqa: BLE001 - portrait is optional context
+                logger.debug(f"[OnlyYou] portrait lookup failed: {exc}")
+                portrait = None
+            portrait_block = _format_portrait_block(
+                portrait_manager, target_type, portrait
+            )
+    return scene_anchor, portrait_block
+
+
+def _format_proactive_prompt(
+    template: Any,
+    fields: dict[str, Any],
+    *,
+    scene_anchor: str = "",
+    portrait_block: str = "",
+) -> str:
+    """Format a proactive prompt and guarantee scene anchor + portrait presence."""
+    prompt = _safe_format_prompt(template, fields)
+    if scene_anchor and scene_anchor not in prompt:
+        prompt = f"{scene_anchor}\n\n{prompt}"
+    if portrait_block and portrait_block not in prompt:
+        prompt = f"{prompt}\n\n{portrait_block}"
+    return prompt
+
+
+def _record_proactive_target_sent(
+    plugin: Any, soul_id: Any, target_umo: Any, now: Optional[float] = None
+) -> None:
+    """Record per-target last-send timestamp + per-target daily count (v3.4)."""
+    sid = str(soul_id or "").strip()
+    target = str(target_umo or "").strip()
+    if not sid or not target:
+        return
+    timestamp = float(now if now is not None else time.time())
+    try:
+        last_map = getattr(plugin, "_proactive_target_last_ts", None)
+        if not isinstance(last_map, dict):
+            last_map = {}
+            setattr(plugin, "_proactive_target_last_ts", last_map)
+        sub = last_map.get(sid)
+        if not isinstance(sub, dict):
+            sub = {}
+            last_map[sid] = sub
+        min_ts = timestamp - _PUBLIC_TARGET_RETENTION_SECONDS
+        for key in list(sub.keys()):
+            try:
+                if float(sub.get(key) or 0.0) < min_ts:
+                    sub.pop(key, None)
+            except (TypeError, ValueError):
+                sub.pop(key, None)
+        sub[target] = timestamp
+    except Exception:  # noqa: BLE001 - bookkeeping must never break a send
+        pass
+    try:
+        daily_map = getattr(plugin, "_proactive_target_daily_counts", None)
+        if not isinstance(daily_map, dict):
+            daily_map = {}
+            setattr(plugin, "_proactive_target_daily_counts", daily_map)
+        day_map = daily_map.get(sid)
+        if not isinstance(day_map, dict):
+            day_map = {}
+            daily_map[sid] = day_map
+        day = datetime.now().strftime("%Y-%m-%d")
+        for key in list(day_map.keys()):
+            entry = day_map.get(key)
+            if isinstance(entry, dict) and str(entry.get("date") or "") != day:
+                day_map.pop(key, None)
+        entry = day_map.get(target)
+        if not isinstance(entry, dict) or str(entry.get("date") or "") != day:
+            entry = {"date": day, "count": 0}
+        try:
+            count = int(entry.get("count") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        entry["count"] = count + 1
+        day_map[target] = entry
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _memory_visible_for_target(
+    item: Any, scene: str, scene_umo: str, user_id: str
+) -> bool:
+    """Local visibility check (defense in depth for MEMORY_MUSE targets)."""
+    visibility = str(getattr(item, "visibility", "private") or "private").strip().lower()
+    if visibility in ("public", "public-safe", "publicsafe"):
+        visibility = "public_safe"
+    source_umo = str(getattr(item, "source_umo", "") or "").strip()
+    owner = str(getattr(item, "user_id", "") or "").strip()
+    target_uid = str(user_id or "").strip()
+    umo = str(scene_umo or "").strip()
+    if scene == "group":
+        if visibility == "public_safe":
+            return True
+        return visibility == "group" and bool(umo) and source_umo == umo
+    if scene == "private":
+        if visibility == "public_safe":
+            return True
+        if visibility == "private":
+            if target_uid and owner == target_uid:
+                return True
+            if not owner and umo and source_umo == umo:
+                return True
+            return False
+        if visibility == "group":
+            return bool(target_uid) and owner == target_uid
+        return False
+    return visibility == "public_safe"
+
+
+def _callable_accepts_keyword(func: Any, keyword: str) -> bool:
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):  # pragma: no cover - builtins/mocks
+        return False
+    if keyword in parameters:
+        return True
+    return any(
+        item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values()
+    )
+
+
 @register(
     "astrbot_plugin_only_you",
     "hidge123",
@@ -782,15 +1631,82 @@ class OnlyYouPlugin(Star):
             except Exception as exc:  # noqa: BLE001 - identity block is optional
                 logger.debug(f"[OnlyYou] attach user_relation failed: {exc}")
         self.session_buffer = SessionBuffer(plugin_config=self.config)
-        self.context_budget = ContextBudgetManager(
-            memory_manager=self.memory_manager,
-            session_buffer=self.session_buffer,
-            plugin_config=self.config,
-            soul_manager=self.soul_manager,
+        # v3.4 scene boundaries: read-only AI portraits (user / group), per-Soul
+        # isolated. Imported lazily so the plugin still boots if the optional
+        # module is unavailable (defensive for partial deployments / tests).
+        self.portrait_manager = None
+        try:
+            from .core.portrait_manager import PortraitManager
+
+            self.portrait_manager = PortraitManager(
+                db=self.db,
+                model_hub=self.model_hub,
+                plugin_config=self.config,
+                user_relation=self.user_relation,
+                session_buffer=self.session_buffer,
+            )
+        except Exception as exc:  # noqa: BLE001 - portraits are optional
+            logger.warning(f"[OnlyYou] PortraitManager unavailable: {exc}")
+        if self.portrait_manager is not None:
+            relation_manager = getattr(self, "user_relation", None)
+            if relation_manager is not None:
+                setter = getattr(relation_manager, "set_portrait_manager", None)
+                if callable(setter):
+                    try:
+                        result = setter(self.portrait_manager)
+                        if inspect.isawaitable(result):
+                            result.close()
+                    except Exception as exc:  # noqa: BLE001 - optional hook
+                        logger.debug(
+                            f"[OnlyYou] relation set_portrait_manager failed: {exc}"
+                        )
+                try:
+                    if getattr(relation_manager, "portrait_manager", None) is None:
+                        relation_manager.portrait_manager = self.portrait_manager
+                except Exception as exc:  # noqa: BLE001 - optional attribute
+                    logger.debug(f"[OnlyYou] relation portrait_manager attach failed: {exc}")
+        budget_kwargs: dict[str, Any] = {
+            "memory_manager": self.memory_manager,
+            "session_buffer": self.session_buffer,
+            "plugin_config": self.config,
+            "soul_manager": self.soul_manager,
             # v2.6: per-user 专属称呼/专属态度 need the relation profiles for the
             # system-prompt block (window peers included).
-            user_relation=self.user_relation,
-        )
+            "user_relation": self.user_relation,
+        }
+        if self.portrait_manager is not None:
+            try:
+                signature = inspect.signature(ContextBudgetManager)
+                parameters = signature.parameters
+                if "portrait_manager" in parameters or any(
+                    item.kind is inspect.Parameter.VAR_KEYWORD
+                    for item in parameters.values()
+                ):
+                    budget_kwargs["portrait_manager"] = self.portrait_manager
+            except (TypeError, ValueError):  # pragma: no cover - exotic callable
+                pass
+        self.context_budget = ContextBudgetManager(**budget_kwargs)
+        if self.portrait_manager is not None:
+            try:
+                if getattr(self.context_budget, "portrait_manager", None) is None:
+                    self.context_budget.portrait_manager = self.portrait_manager
+            except Exception as exc:  # noqa: BLE001 - optional attribute
+                logger.debug(f"[OnlyYou] context_budget portrait attach failed: {exc}")
+            attach_portraits = getattr(
+                self.memory_manager, "attach_portrait_manager", None
+            )
+            if callable(attach_portraits):
+                try:
+                    result = attach_portraits(self.portrait_manager)
+                    if inspect.isawaitable(result):
+                        result.close()
+                except Exception as exc:  # noqa: BLE001 - optional hook
+                    logger.debug(f"[OnlyYou] memory portrait attach failed: {exc}")
+            try:
+                if getattr(self.memory_manager, "portrait_manager", None) is None:
+                    self.memory_manager.portrait_manager = self.portrait_manager
+            except Exception as exc:  # noqa: BLE001 - optional attribute
+                logger.debug(f"[OnlyYou] memory portrait attribute failed: {exc}")
         self.atmosphere_reader = AtmosphereReader(
             session_buffer=self.session_buffer,
             model_hub=self.model_hub,
@@ -862,6 +1778,13 @@ class OnlyYouPlugin(Star):
         # the per-Soul daily IDLE_ROAM counter ({"date": "YYYY-MM-DD", "count": n}).
         self._recent_proactive_messages: dict[str, list[str]] = {}
         self._idle_roam_daily_counts: dict[str, dict[str, Any]] = {}
+        # v3.4 Route-then-Write per-target proactive rotation bookkeeping:
+        # {soul_id: {target_umo: last_ts}} and
+        # {soul_id: {target_umo: {"date": "YYYY-MM-DD", "count": n}}}.
+        self._proactive_target_last_ts: dict[str, dict[str, float]] = {}
+        self._proactive_target_daily_counts: dict[str, dict[str, dict[str, Any]]] = {}
+        # Strong references to background portrait-synthesis jobs.
+        self._portrait_tasks: set[asyncio.Task] = set()
 
     async def _ensure_initialized(self) -> None:
         if self._initialized:
@@ -1041,6 +1964,12 @@ class OnlyYouPlugin(Star):
             if not task.done():
                 task.cancel()
         self._bg_tasks.clear()
+        portrait_tasks = getattr(self, "_portrait_tasks", None)
+        if isinstance(portrait_tasks, set):
+            for task in list(portrait_tasks):
+                if not task.done():
+                    task.cancel()
+            portrait_tasks.clear()
         try:
             await self.model_hub.dispose()
         except Exception as e:
@@ -1245,6 +2174,80 @@ class OnlyYouPlugin(Star):
                 for stale_uid in list(mapping.keys())[:overflow]:
                     mapping.pop(stale_uid, None)
 
+        def _nested_float_map(attr: str, key: str) -> None:
+            """Restore ``{soul_id: {target_umo: timestamp}}`` (7-day TTL clamp)."""
+            mapping = getattr(self, attr, None)
+            if not isinstance(mapping, dict):
+                mapping = {}
+                try:
+                    setattr(self, attr, mapping)
+                except Exception:  # pragma: no cover - defensive
+                    return
+            raw = snapshot.get(key)
+            if not isinstance(raw, dict):
+                return
+            now = time.time()
+            min_ts = now - 7 * 24 * 60 * 60
+            for soul_key, payload in raw.items():
+                if not isinstance(soul_key, str) or not soul_key:
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                cleaned: dict[str, float] = {}
+                for target, value in payload.items():
+                    if not isinstance(target, str) or not target:
+                        continue
+                    try:
+                        timestamp = float(value)
+                    except (TypeError, ValueError):
+                        continue
+                    if timestamp <= 0 or timestamp < min_ts:
+                        continue
+                    if timestamp > now:
+                        timestamp = now
+                    cleaned[target] = timestamp
+                if cleaned:
+                    current = mapping.get(soul_key)
+                    merged = dict(current) if isinstance(current, dict) else {}
+                    merged.update(cleaned)
+                    mapping[soul_key] = merged
+
+        def _nested_daily_map(attr: str, key: str) -> None:
+            """Restore ``{soul_id: {target_umo: {"date", "count"}}}``."""
+            mapping = getattr(self, attr, None)
+            if not isinstance(mapping, dict):
+                mapping = {}
+                try:
+                    setattr(self, attr, mapping)
+                except Exception:  # pragma: no cover - defensive
+                    return
+            raw = snapshot.get(key)
+            if not isinstance(raw, dict):
+                return
+            for soul_key, payload in raw.items():
+                if not isinstance(soul_key, str) or not soul_key:
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                cleaned: dict[str, dict[str, Any]] = {}
+                for target, entry in payload.items():
+                    if not isinstance(target, str) or not target:
+                        continue
+                    if not isinstance(entry, dict):
+                        continue
+                    date_text = str(entry.get("date") or "").strip()
+                    try:
+                        count_value = int(entry.get("count") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if date_text and count_value > 0:
+                        cleaned[target] = {"date": date_text, "count": count_value}
+                if cleaned:
+                    current = mapping.get(soul_key)
+                    merged = dict(current) if isinstance(current, dict) else {}
+                    merged.update(cleaned)
+                    mapping[soul_key] = merged
+
         try:
             _dict_of_sets("_shared_video_ids", "shared_video_ids")
             _dict_of_sets("_mused_busy_keys", "mused_busy_keys")
@@ -1259,6 +2262,12 @@ class OnlyYouPlugin(Star):
             _known_l3()
             _recent_proactive()
             _idle_roam_daily()
+            _nested_float_map(
+                "_proactive_target_last_ts", "proactive_target_last_ts"
+            )
+            _nested_daily_map(
+                "_proactive_target_daily_counts", "proactive_target_daily_counts"
+            )
         except Exception as exc:  # noqa: BLE001 - a dirty snapshot must not block boot
             logger.warning(f"[OnlyYou] restore runtime state failed: {exc}")
 
@@ -1381,6 +2390,62 @@ class OnlyYouPlugin(Star):
                     result[soul_key] = {"date": date_text, "count": count_value}
             return result
 
+        def _nested_float_payload(attr: str) -> dict[str, dict[str, float]]:
+            raw = getattr(self, attr, None)
+            result: dict[str, dict[str, float]] = {}
+            if not isinstance(raw, dict):
+                return result
+            now = time.time()
+            min_ts = now - 7 * 24 * 60 * 60
+            for soul_key, payload in raw.items():
+                if not isinstance(soul_key, str) or not soul_key:
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                cleaned: dict[str, float] = {}
+                for target, value in payload.items():
+                    if not isinstance(target, str) or not target:
+                        continue
+                    try:
+                        timestamp = float(value)
+                    except (TypeError, ValueError):
+                        continue
+                    if timestamp <= 0 or timestamp < min_ts:
+                        continue
+                    if timestamp > now:
+                        timestamp = now
+                    cleaned[target] = timestamp
+                if cleaned:
+                    result[soul_key] = cleaned
+            return result
+
+        def _nested_daily_payload(attr: str) -> dict[str, dict[str, dict[str, Any]]]:
+            raw = getattr(self, attr, None)
+            result: dict[str, dict[str, dict[str, Any]]] = {}
+            if not isinstance(raw, dict):
+                return result
+            for soul_key, payload in raw.items():
+                if not isinstance(soul_key, str) or not soul_key:
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                cleaned: dict[str, dict[str, Any]] = {}
+                for target, entry in payload.items():
+                    if not isinstance(target, str) or not target:
+                        continue
+                    if not isinstance(entry, dict):
+                        continue
+                    date_text = str(entry.get("date") or "").strip()
+                    try:
+                        count_value = int(entry.get("count") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if date_text and count_value > 0:
+                        cleaned[target] = {"date": date_text, "count": count_value}
+                if cleaned:
+                    result[soul_key] = cleaned
+            return result
+
         store = getattr(self, "runtime_state_store", None)
         if store is None:
             return
@@ -1397,6 +2462,12 @@ class OnlyYouPlugin(Star):
                 "known_l3_umos": _string_map("_known_l3_umos"),
                 "recent_proactive_messages": _recent_proactive_map(),
                 "idle_roam_daily_counts": _idle_roam_daily_map(),
+                "proactive_target_last_ts": _nested_float_payload(
+                    "_proactive_target_last_ts"
+                ),
+                "proactive_target_daily_counts": _nested_daily_payload(
+                    "_proactive_target_daily_counts"
+                ),
             }
             await store.save(snapshot)
         except Exception as exc:  # noqa: BLE001 - persistence is best-effort only
@@ -1560,84 +2631,45 @@ class OnlyYouPlugin(Star):
                 terms.append(token)
         return terms[:20]
 
-    async def _pick_surf_share_target(self, soul: Any, review: Any = None) -> str:
-        """Pick where a surfed video should be shared (v2.14).
+    async def _pick_surf_share_target(
+        self,
+        soul: Any,
+        review: Any = None,
+        allowed_platforms: Any = None,
+        blocked_platforms: Any = None,
+    ) -> str:
+        """Pick where a surfed video is shared (v3.4, no L3 priority).
 
-        1. 有 ★L3 私聊（且其主动消息开关开启）时优先私聊；
-        2. 开启 ``surf_share_allow_groups`` 后，回退到「已开启主动回复的活跃群聊」，
-           并优先选择群聊近期滑窗消息与视频 ``tags / title`` 有话题交集的群。
+        Uses the same eligible proactive pool as IDLE_ROAM (bound platform scope,
+        proactive enabled, per-target cooldown + daily cap; private L2/L3 recent
+        chats, plus active groups when ``surf_share_allow_groups`` is on) and
+        rotates by LRU (oldest last-sent target; topic overlap breaks ties).
+        An empty pool logs a warning and returns ``""`` — no latest-L3 fallback.
         """
         cfg = self._surf_share_cfg()
-        try:
-            target = await self._latest_allowed_l3_umo(soul)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(f"[OnlyYou] L3 share target lookup failed: {exc}")
-            target = ""
-        if target:
-            return target
-        if not self._cfg_bool_value(cfg.get("surf_share_allow_groups", False), False):
-            return ""
-        manager = getattr(self, "user_relation", None)
-        lister = getattr(manager, "list_groups", None) if manager is not None else None
-        if not callable(lister):
-            return ""
-        try:
-            groups = lister(str(getattr(soul, "soul_id", "") or ""))
-            if inspect.isawaitable(groups):
-                groups = await groups
-        except Exception as exc:  # noqa: BLE001 - never block the share gate
-            logger.debug(f"[OnlyYou] list_groups failed: {exc}")
-            return ""
-
-        video = getattr(review, "video", None)
-        video_terms: list[str] = []
-        if video is not None:
-            for tag in list(getattr(video, "tags", []) or [])[:6]:
-                video_terms.extend(self._topic_terms(str(tag)))
-            video_terms.extend(self._topic_terms(str(getattr(video, "title", "") or "")))
-            matched = str(getattr(video, "matched_preference", "") or "")
-            if matched:
-                video_terms.extend(self._topic_terms(matched))
-        video_terms = list(dict.fromkeys(video_terms))[:12]
-
-        now = time.time()
-        best_umo = ""
-        best_score = float("-inf")
-        for group in list(groups or [])[:20]:
-            if group is None:
-                continue
-            umo = str(getattr(group, "umo", "") or "")
-            if not umo or not self._umo_is_group(umo):
-                continue
-            if not bool(getattr(group, "proactive_enabled", True)):
-                continue
-            last_active = int(getattr(group, "last_active_at", 0) or 0)
-            # 只考虑近期仍活跃的群（7 天内有消息）；0 = 未知，交给后面的话题分。
-            if last_active and (now - last_active) > 7 * 86400:
-                continue
-            overlap = 0
-            if video_terms:
-                window_text = ""
-                try:
-                    window_text = " ".join(
-                        str(item or "")
-                        for item in self.session_buffer.get_window_contents(umo)
-                    )
-                except Exception:  # noqa: BLE001
-                    window_text = ""
-                overlap = sum(1 for term in video_terms if term and term in window_text)
-            # 话题交集优先，其次最近活跃程度（7 天内归一化到 0~7）。
-            freshness = max(0.0, 7.0 - (now - last_active) / 86400.0) if last_active else 0.0
-            score = overlap * 10.0 + freshness
-            if score > best_score:
-                best_score = score
-                best_umo = umo
-        if best_umo:
-            logger.info(
-                f"[OnlyYou] SURF share target = group {best_umo} "
-                f"(topic score {best_score:.1f})"
+        allow_groups = self._cfg_bool_value(
+            cfg.get("surf_share_allow_groups", False), False
+        )
+        target = await _select_proactive_target(
+            self,
+            soul,
+            allowed_platforms=allowed_platforms,
+            blocked_platforms=blocked_platforms,
+            allow_groups=allow_groups,
+            review=review,
+        )
+        if target is None or not target.get("umo"):
+            logger.warning(
+                "[OnlyYou] SURF share skipped: no eligible proactive target; "
+                "skipped without fallback"
             )
-        return best_umo
+            return ""
+        target_umo = str(target.get("umo") or "")
+        logger.info(
+            f"[OnlyYou] SURF share target = {target_umo} "
+            f"(LRU rotation, topic overlap={int(target.get('overlap') or 0)})"
+        )
+        return target_umo
 
     def _surfing_enabled(self, soul: Any) -> bool:
         """Per-Soul cyber-surfing switch (``settings.surfing_enabled``, default True)."""
@@ -1681,6 +2713,26 @@ class OnlyYouPlugin(Star):
                 for key in doomed:
                     mapping.pop(key, None)
                 stats["caches"] += len(doomed)
+
+        # v3.4: per-target proactive rotation bookkeeping keyed by target UMO.
+        for attr in (
+            "_proactive_target_last_ts",
+            "_proactive_target_daily_counts",
+        ):
+            nested = getattr(self, attr, None)
+            if not isinstance(nested, dict):
+                continue
+            for soul_key, payload in list(nested.items()):
+                if not isinstance(payload, dict):
+                    continue
+                doomed_targets = [
+                    key for key in payload.keys() if str(key).startswith(prefix)
+                ]
+                for key in doomed_targets:
+                    payload.pop(key, None)
+                stats["caches"] += len(doomed_targets)
+                if not payload:
+                    nested.pop(soul_key, None)
 
         # v2.10: the read-air probability gate keeps a rolling hourly budget per UMO.
         reader = getattr(self, "atmosphere_reader", None)
@@ -1916,15 +2968,19 @@ class OnlyYouPlugin(Star):
     def _fallback_busy_completion(
         task_title: str, progress: int, interrupted_by: str = ""
     ) -> str:
-        """Random 4-flavor fallback used when the decision LLM is unavailable."""
+        """Neutral random 4-flavor fallback when the completion LLM is unavailable.
+
+        v3.4 scene boundaries: ``interrupted_by`` is accepted for signature
+        compatibility but never appears in the text — this string becomes a
+        public-safe Tier 1 memory / Qzone source.
+        """
         title = (task_title or "手头的事").strip() or "手头的事"
         if progress < 100:
-            who = (interrupted_by or "临时打断").strip() or "临时打断"
             templates = [
-                f"{title}刚做到一半就被{who}打断了，心里有点痒痒的，回头还得接着弄",
-                f"本来在{title}，结果被{who}叫走，进度停在{progress}%有点不甘心",
-                f"{title}做到{progress}%只好先放下，杯子里的水都还没喝完，{who}就来了",
-                f"差一点点就能把{title}收尾了，被{who}一打岔全乱套，回头再收拾吧",
+                f"{title}刚做到一半就被人叫走打断了，心里有点痒痒的，回头还得接着弄",
+                f"本来在{title}，临时有事被打断，进度停在{progress}%有点不甘心",
+                f"{title}做到{progress}%只好先放下，杯子里的水都还没喝完，临时有事就先忙别的去了",
+                f"差一点点就能把{title}收尾了，被人叫走一打岔全乱套，回头再收拾吧",
             ]
         else:
             templates = [
@@ -1974,11 +3030,20 @@ class OnlyYouPlugin(Star):
                 progress = max(0, min(100, int(progress_pct)))
             except (TypeError, ValueError):
                 progress = 100
-            interrupted_by = (interrupted_by or "").strip()
+            interrupted_uid = str(interrupted_by or "").strip() or str(
+                getattr(block, "interrupted_by_uid", "") or ""
+            ).strip()
+            # Audit-only: the uid stays on the block and never enters the prompt,
+            # completion_result or the public Tier 1 memory.
+            if interrupted_uid:
+                try:
+                    block.interrupted_by_uid = interrupted_uid
+                except Exception:  # pragma: no cover - stub tolerance
+                    pass
             status_desc = (
                 "顺利100%完成"
                 if progress >= 100
-                else f"做到{progress}%被{interrupted_by or '临时打断'}打断"
+                else f"做到{progress}%时临时有事被打断了"
             )
             block_title = str(getattr(block, "title", "") or "").strip() or "手头的事"
 
@@ -2005,7 +3070,7 @@ class OnlyYouPlugin(Star):
                 keywords = str(data.get("keywords") or "").strip()
             if not completion_memory:
                 completion_memory = self._fallback_busy_completion(
-                    block_title, progress, interrupted_by
+                    block_title, progress, interrupted_uid
                 )
             completion_memory = completion_memory[:60]
             if not keywords:
@@ -2016,13 +3081,22 @@ class OnlyYouPlugin(Star):
             await self.deck_engine.save_run(run)
 
             try:
-                await self.memory_manager.add_memory(
-                    soul_id=soul.soul_id,
-                    content=completion_memory,
-                    keywords=keywords,
-                    importance=4,
-                    memory_tier=1,
-                )
+                add_kwargs = {
+                    "soul_id": soul.soul_id,
+                    "content": completion_memory,
+                    "keywords": keywords,
+                    "importance": 4,
+                    "memory_tier": 1,
+                    "visibility": "public_safe",
+                    "source_umo": "",
+                }
+                try:
+                    await self.memory_manager.add_memory(**add_kwargs)
+                except TypeError:
+                    # Minimal stubs predating visibility support.
+                    add_kwargs.pop("visibility", None)
+                    add_kwargs.pop("source_umo", None)
+                    await self.memory_manager.add_memory(**add_kwargs)
             except Exception as exc:  # noqa: BLE001 - never break the mutator/heartbeat
                 logger.warning(f"[OnlyYou] busy completion memory write failed: {exc}")
             if inflight is not None:
@@ -2226,28 +3300,18 @@ class OnlyYouPlugin(Star):
     def _resolve_idle_roam_target(
         self, data: Any, group_hint: str = "", allowed_platforms: Any = None
     ) -> str:
-        """Resolve the LLM ``target`` (``GROUP`` / ``PRIVATE_L3``) into a concrete UMO."""
-        if not isinstance(data, dict):
+        """Legacy helper kept for test compatibility only.
+
+        v3.4 Route-then-Write selects the target *before* generation, so LLM output
+        never redirects a proactive message. Only an explicit ``GROUP_LURK`` group
+        hint resolves; the latest-L3 fallback is gone and production never calls
+        this method.
+        """
+        if not isinstance(data, dict) or not group_hint:
             return ""
         target = str(data.get("target") or "").strip().upper()
         if target in ("GROUP", "GROUP_LURK"):
-            if group_hint:
-                return group_hint
-            try:
-                groups = [
-                    umo
-                    for umo in self._known_group_umos
-                    if umo
-                    and umo != "default_umo"
-                    and _umo_in_platform_scope(str(umo), allowed_platforms=allowed_platforms)
-                ]
-            except Exception:
-                groups = []
-            return random.choice(groups) if groups else ""
-        if target in ("PRIVATE_L3", "PRIVATE"):
-            return self._latest_l3_umo(allowed_platforms=allowed_platforms)
-        if not target:
-            return group_hint or self._latest_l3_umo(allowed_platforms=allowed_platforms)
+            return group_hint
         return ""
 
     @staticmethod
@@ -2424,21 +3488,48 @@ class OnlyYouPlugin(Star):
                 break
         return texts, keys
 
-    async def _sample_muse_memory(self, soul_id: str) -> list[Any]:
-        """Pick exactly one memory that has not been mused for 72h (no fallback)."""
+    async def _sample_muse_memory(
+        self,
+        soul_id: str,
+        target_umo: str = "",
+        target_is_group: bool = False,
+        target_uid: str = "",
+    ) -> list[Any]:
+        """Pick one target-visible memory not mused for 72h (no fallback).
+
+        v3.4 scene boundaries: MEMORY_MUSE must only use material visible for the
+        already-selected target session (``private``/``group`` scene + own
+        ``public_safe``). An empty result is a skip, never a global re-sample.
+        """
         sampler = getattr(self.memory_manager, "sample_muse_memories", None)
-        if not callable(sampler):
+        if not callable(sampler) or not str(target_umo or "").strip():
             return []
+        scene_umo = str(target_umo or "").strip()
+        scene = "group" if target_is_group else "private"
+        target_uid = str(target_uid or "").strip()
         recent_ids = list((getattr(self, "_mused_memory_ids", None) or {}).get(soul_id, []))
+        sampler_kwargs: dict[str, Any] = {
+            "soul_id": soul_id,
+            "exclude_ids": recent_ids,
+            "pick": _plugin_runtime_int(self, "muse_pick_count", 3),
+        }
+        for key, value in (
+            ("scene", scene),
+            ("scene_umo", scene_umo),
+            ("user_id", target_uid),
+        ):
+            if _callable_accepts_keyword(sampler, key):
+                sampler_kwargs[key] = value
         try:
-            sampled = await sampler(
-                soul_id=soul_id,
-                exclude_ids=recent_ids,
-                pick=_plugin_runtime_int(self, "muse_pick_count", 3),
-            )
+            sampled = await sampler(**sampler_kwargs)
         except TypeError:
             try:
-                sampled = await sampler(soul_id)
+                # Older sampler signatures: sample, then enforce visibility locally.
+                sampled = await sampler(
+                    soul_id=soul_id,
+                    exclude_ids=recent_ids,
+                    pick=_plugin_runtime_int(self, "muse_pick_count", 3),
+                )
             except Exception as exc:  # noqa: BLE001 - never break the heartbeat
                 logger.warning(f"[OnlyYou] sample_muse_memories failed: {exc}")
                 return []
@@ -2456,6 +3547,8 @@ class OnlyYouPlugin(Star):
             except (TypeError, ValueError):
                 continue
         for item in sampled or []:
+            if not _memory_visible_for_target(item, scene, scene_umo, target_uid):
+                continue
             try:
                 memory_id = int(getattr(item, "id", 0) or 0)
                 created_at = int(getattr(item, "created_at", 0) or 0)
@@ -2483,19 +3576,24 @@ class OnlyYouPlugin(Star):
         allowed_platforms: Any = None,
         blocked_platforms: Any = None,
     ) -> bool:
-        """Execute one ``IDLE_ROAM`` proactive action (v2.12).
+        """Execute one ``IDLE_ROAM`` proactive action (v3.4 Route-then-Write).
 
-        Order of gates (contract §4):
+        Order of gates:
 
         1. cooldown (default 120min) and per-day cap (default 3);
         2. branch A ``GROUP_LURK`` — reply to a group unread backlog when the
-           atmosphere decision says REPLY (consumed even on IGNORE);
-        3. trigger probability gate (default 35%) — a cooled-down tick no longer
-           speaks mechanically every time;
+           atmosphere decision says REPLY (consumed even on IGNORE). The target
+           is pinned to the selected group; LLM output never redirects it;
+        3. trigger probability gate (default 35%);
         4. weighted mode pick (default 70% ``PERSONA_TOPIC`` / 30% ``MEMORY_MUSE``);
-           an empty memory pool **falls through to PERSONA_TOPIC**, it never falls
-           back to the full memory list (the old re-reading bug);
-        5. anti-repetition guard built from the last 5 proactive messages.
+        5. build the eligible target pool (bound platforms + proactive enabled +
+           per-target cooldown/daily cap; private L2/L3 + active groups), pick the
+           LRU target. Empty pool -> warning + skip (never fall back to latest L3);
+        6. ``MEMORY_MUSE`` samples only target-visible memories; empty -> warning +
+           skip (never fall back to ``PERSONA_TOPIC``);
+        7. prompt receives the selected scene anchor + portrait; the model only
+           writes ``{"message": "..."}``;
+        8. anti-repetition guard built from the last 5 proactive messages.
 
         Returns True only when a proactive message was actually sent.
         """
@@ -2536,17 +3634,28 @@ class OnlyYouPlugin(Star):
                 )
                 if decision_reply:
                     unread_text = self.session_buffer.format_unread_batch(batch)
-                    prompt = IDLE_ROAM_PROACTIVE_PROMPT.format(
-                        soul_name=soul.name,
-                        speaking_style=soul.speaking_style or "自然口语短句",
-                        current_slot_title=slot_title,
-                        roam_mode="GROUP_LURK",
-                        context_material=(
-                            f"群〖{umo}〗里你休息/忙时错过的未读消息：\n{unread_text}\n\n"
-                            f"最近群聊上下文：\n{transcript}"
-                        ),
-                        current_time=current_time,
-                        anti_repeat_block=anti_repeat,
+                    target_info = await _resolve_proactive_target_info(self, soul, umo)
+                    scene_anchor, portrait_block = await _build_target_scene_context(
+                        self, soul, target_info
+                    )
+                    prompt = _format_proactive_prompt(
+                        IDLE_ROAM_PROACTIVE_PROMPT,
+                        {
+                            "soul_name": soul.name,
+                            "speaking_style": soul.speaking_style or "自然口语短句",
+                            "current_slot_title": slot_title,
+                            "roam_mode": "GROUP_LURK",
+                            "context_material": (
+                                f"群〖{umo}〗里你休息/忙时错过的未读消息：\n{unread_text}\n\n"
+                                f"最近群聊上下文：\n{transcript}"
+                            ),
+                            "current_time": current_time,
+                            "anti_repeat_block": anti_repeat,
+                            "scene_anchor": scene_anchor,
+                            "portrait_block": portrait_block,
+                        },
+                        scene_anchor=scene_anchor,
+                        portrait_block=portrait_block,
                     )
                     data = await _hub_call_json(
                         self.model_hub,
@@ -2556,18 +3665,9 @@ class OnlyYouPlugin(Star):
                         default=None,
                         soul=soul,
                     )
-                    target_umo = self._resolve_idle_roam_target(
-                        data, group_hint=umo, allowed_platforms=allowed_platforms
-                    )
+                    # Route-then-Write: target pinned to the selected unread group.
+                    target_umo = umo
                     message = self._extract_idle_roam_message(data)
-                    if target_umo and message and not await self._proactive_target_allowed(
-                        soul, target_umo
-                    ):
-                        logger.info(
-                            "[OnlyYou] IDLE_ROAM(GROUP_LURK) skipped: proactive disabled "
-                            f"for target {target_umo}"
-                        )
-                        target_umo = ""
                     if target_umo and message:
                         audio_path = await self._maybe_synthesize_proactive(message, soul)
                         sent = await self.platform_bridge.send_proactive_message(
@@ -2581,6 +3681,7 @@ class OnlyYouPlugin(Star):
                         if sent:
                             self._last_group_lurk_ts[umo] = now
                             self._record_idle_roam_sent(soul_id, message)
+                            _record_proactive_target_sent(self, soul_id, target_umo, now)
                             self.session_buffer.ack_unread(umo, seqs)
                             logger.info(
                                 "[OnlyYou] IDLE_ROAM(GROUP_LURK) proactive message sent "
@@ -2640,16 +3741,51 @@ class OnlyYouPlugin(Star):
             # ---- 按权重选择话题模式（人设新话题 vs 旧记忆联想） ----
             persona_ratio = self._idle_roam_persona_ratio()
             use_persona = random.randint(1, 100) <= persona_ratio
+
+            # ---- Route-then-Write: choose the target BEFORE generating ----
+            target = await _select_proactive_target(
+                self,
+                soul,
+                allowed_platforms=allowed_platforms,
+                blocked_platforms=blocked_platforms,
+                allow_groups=True,
+            )
+            if target is None:
+                logger.warning(
+                    "[OnlyYou] IDLE_ROAM skipped: no eligible proactive target; "
+                    "skipped without fallback"
+                )
+                return False
+            target_umo = str(target.get("umo") or "")
+            target_uid = str(target.get("user_uid") or "")
+            target_is_group = bool(target.get("is_group"))
+            if not target_umo:
+                logger.warning(
+                    "[OnlyYou] IDLE_ROAM skipped: no eligible proactive target; "
+                    "skipped without fallback"
+                )
+                return False
+
             picked_memories: list[Any] = []
             if not use_persona:
-                picked_memories = await self._sample_muse_memory(soul_id)
+                picked_memories = await self._sample_muse_memory(
+                    soul_id,
+                    target_umo=target_umo,
+                    target_is_group=target_is_group,
+                    target_uid=target_uid,
+                )
                 if not picked_memories:
-                    # 绝不回退到 list_memories() 全量硬抽（旧版复读 bug 的根因）。
-                    logger.info(
-                        "[OnlyYou] IDLE_ROAM: no cooled-down memory, "
-                        "falling back to PERSONA_TOPIC"
+                    # v3.4: no compliant target-visible memory -> warning + skip.
+                    # Never fall back to PERSONA_TOPIC or a global memory sample.
+                    logger.warning(
+                        "[OnlyYou] IDLE_ROAM(MEMORY_MUSE) skipped: no compliant "
+                        "target-visible memory; skipped without fallback"
                     )
-                    use_persona = True
+                    return False
+
+            scene_anchor, portrait_block = await _build_target_scene_context(
+                self, soul, target
+            )
 
             busy_texts: list[str] = []
             busy_keys: list[str] = []
@@ -2658,19 +3794,29 @@ class OnlyYouPlugin(Star):
                     current_slot_title=slot_title
                 )
                 busy_texts, busy_keys = self._unused_busy_results(soul_id, run)
-                prompt = PERSONA_RANDOM_TOPIC_PROMPT.format(
-                    soul_name=soul.name,
-                    soul_archetype=soul.archetype or "有生活气息的普通网友",
-                    speaking_style=soul.speaking_style or "自然口语短句",
-                    current_time=current_time,
-                    current_slot_title=slot_title,
-                    soul_summary=self._render_soul_summary(soul) or "（角色卡暂无摘要）",
-                    busy_results_text=(
-                        "\n".join(f"- {text}" for text in busy_texts)
-                        or "今天暂时还没忙完什么"
-                    ),
-                    inspiration_facet=inspire,
-                    anti_repeat_block=anti_repeat,
+                prompt = _format_proactive_prompt(
+                    PERSONA_RANDOM_TOPIC_PROMPT,
+                    {
+                        "soul_name": soul.name,
+                        "soul_archetype": soul.archetype or "有生活气息的普通网友",
+                        "speaking_style": soul.speaking_style or "自然口语短句",
+                        "current_time": current_time,
+                        "current_slot_title": slot_title,
+                        "soul_summary": self._render_soul_summary(soul)
+                        or "（角色卡暂无摘要）",
+                        "busy_results_text": (
+                            "\n".join(f"- {text}" for text in busy_texts)
+                            or "今天暂时还没忙完什么"
+                        ),
+                        "inspiration_facet": inspire,
+                        "anti_repeat_block": anti_repeat,
+                        "scene_anchor": scene_anchor,
+                        "portrait_block": portrait_block,
+                        "target_label": target.get("display_name")
+                        or target_umo,
+                    },
+                    scene_anchor=scene_anchor,
+                    portrait_block=portrait_block,
                 )
                 roam_mode = "PERSONA_TOPIC"
             else:
@@ -2680,35 +3826,40 @@ class OnlyYouPlugin(Star):
                     f"{getattr(item, 'content', '')}"
                     for item in picked_memories
                 )
-                prompt = IDLE_ROAM_PROACTIVE_PROMPT.format(
-                    soul_name=soul.name,
-                    speaking_style=soul.speaking_style or "自然口语短句",
-                    current_slot_title=slot_title,
-                    roam_mode="MEMORY_MUSE",
-                    context_material=context_material,
-                    current_time=current_time,
-                    anti_repeat_block=anti_repeat,
+                prompt = _format_proactive_prompt(
+                    IDLE_ROAM_PROACTIVE_PROMPT,
+                    {
+                        "soul_name": soul.name,
+                        "speaking_style": soul.speaking_style or "自然口语短句",
+                        "current_slot_title": slot_title,
+                        "roam_mode": "MEMORY_MUSE",
+                        "context_material": context_material,
+                        "current_time": current_time,
+                        "anti_repeat_block": anti_repeat,
+                        "scene_anchor": scene_anchor,
+                        "portrait_block": portrait_block,
+                        "target_label": target.get("display_name")
+                        or target_umo,
+                    },
+                    scene_anchor=scene_anchor,
+                    portrait_block=portrait_block,
                 )
                 roam_mode = "MEMORY_MUSE"
 
             data = await _hub_call_json(
-                self.model_hub, prompt, role="main", default=None, soul=soul
+                self.model_hub,
+                prompt,
+                role="main",
+                umo=target_umo,
+                default=None,
+                soul=soul,
             )
-            target_umo = self._resolve_idle_roam_target(
-                data, group_hint="", allowed_platforms=allowed_platforms
-            )
+            # Route-then-Write: only the message is taken; any legacy ``target``
+            # key in the model output is tolerated and ignored.
             message = self._extract_idle_roam_message(data)
-            if target_umo and message and not await self._proactive_target_allowed(
-                soul, target_umo
-            ):
+            if not message:
                 logger.info(
-                    f"[OnlyYou] IDLE_ROAM({roam_mode}) skipped: proactive disabled for "
-                    f"target {target_umo}"
-                )
-                target_umo = ""
-            if not (target_umo and message):
-                logger.info(
-                    f"[OnlyYou] IDLE_ROAM({roam_mode}) skipped: no target or empty message"
+                    f"[OnlyYou] IDLE_ROAM({roam_mode}) skipped: empty message"
                 )
                 return False
 
@@ -2728,6 +3879,7 @@ class OnlyYouPlugin(Star):
                 return False
 
             self._record_idle_roam_sent(soul_id, message)
+            _record_proactive_target_sent(self, soul_id, target_umo, now)
             if busy_keys:
                 mused = getattr(self, "_mused_busy_keys", None)
                 if isinstance(mused, dict):
@@ -2814,6 +3966,7 @@ class OnlyYouPlugin(Star):
             return 0
 
         now = time.time()
+        soul_id = str(getattr(soul, "soul_id", "") or "")
         cooldown = self._private_catchup_cooldown_seconds()
         slot_title = str(getattr(current_slot, "title", "") or "休息/忙档")
         current_time = datetime.now().strftime("%H:%M")
@@ -2902,12 +4055,20 @@ class OnlyYouPlugin(Star):
             self.session_buffer.ack_unread(
                 umo, [int(getattr(message, "seq", 0) or 0) for message in batch]
             )
+            _record_proactive_target_sent(self, soul_id, umo, now)
             processed += 1
             logger.info(
                 "[OnlyYou] UNREAD_PRIVATE_CATCHUP sent to %s (consumed %d unread)",
                 umo,
                 len(batch),
             )
+        if processed > 0:
+            persister = getattr(self, "_persist_runtime_state", None)
+            if callable(persister):
+                try:
+                    await persister()
+                except Exception as exc:  # noqa: BLE001 - best-effort
+                    logger.debug(f"[OnlyYou] persist runtime state failed: {exc}")
         return processed
 
     # ==========================================================================
@@ -3027,7 +4188,16 @@ class OnlyYouPlugin(Star):
                 review = await self.surfing_pipeline.surf_once(
                     soul=soul, current_state=BotState.IDLE
                 )
-                await self._maybe_share_surfed_video(soul, run, current_slot, review)
+                share_kwargs: dict[str, Any] = {}
+                share_fn = getattr(self, "_maybe_share_surfed_video", None)
+                if callable(share_fn):
+                    if _callable_accepts_keyword(share_fn, "allowed_platforms"):
+                        share_kwargs["allowed_platforms"] = allowed_platforms
+                    if _callable_accepts_keyword(share_fn, "blocked_platforms"):
+                        share_kwargs["blocked_platforms"] = blocked_platforms
+                await self._maybe_share_surfed_video(
+                    soul, run, current_slot, review, **share_kwargs
+                )
         elif action == ActionType.IDLE_ROAM:
             await self._run_idle_roam_action(
                 soul,
@@ -3111,14 +4281,20 @@ class OnlyYouPlugin(Star):
         return (cover_url or None, video_url or None)
 
     async def _maybe_share_surfed_video(
-        self, soul: Any, run: Any, current_slot: Any, review: Any
+        self,
+        soul: Any,
+        run: Any,
+        current_slot: Any,
+        review: Any,
+        allowed_platforms: Any = None,
+        blocked_platforms: Any = None,
     ) -> bool:
         """Share one surfed video when all v2.8/v2.14 gates pass.
 
         Gates: not a degraded vision fallback + video never shared before +
         ``score >= surf_share_min_score`` + surf-share cooldown + IDLE_ROAM cooldown.
-        Target: most recent allowed ★L3 private chat, or (``surf_share_allow_groups``)
-        an active group with proactive replies enabled and topical overlap.
+        Target (v3.4): same eligible pool as IDLE_ROAM (no ★L3 priority), rotated
+        by LRU; groups participate only when ``surf_share_allow_groups`` is on.
         Media: raw video (<=180s) -> cover image card -> plain text degradation.
         """
         try:
@@ -3212,13 +4388,29 @@ class OnlyYouPlugin(Star):
 
             picker = getattr(self, "_pick_surf_share_target", None)
             if callable(picker):
-                target_umo = await picker(soul, review)
-            else:  # pragma: no cover - duck-typed fakes without the v2.14 picker
-                target_umo = await self._latest_allowed_l3_umo(soul)
+                picker_kwargs: dict[str, Any] = {}
+                if _callable_accepts_keyword(picker, "allowed_platforms"):
+                    picker_kwargs["allowed_platforms"] = allowed_platforms
+                if _callable_accepts_keyword(picker, "blocked_platforms"):
+                    picker_kwargs["blocked_platforms"] = blocked_platforms
+                target_umo = await picker(soul, review, **picker_kwargs)
+            else:  # pragma: no cover - duck-typed fakes without the picker
+                allow_groups_for_target = _plugin_runtime_bool(
+                    self, "surf_share_allow_groups", False
+                )
+                selected = await _select_proactive_target(
+                    self,
+                    soul,
+                    allowed_platforms=allowed_platforms,
+                    blocked_platforms=blocked_platforms,
+                    allow_groups=allow_groups_for_target,
+                    review=review,
+                )
+                target_umo = str(selected.get("umo") or "") if selected else ""
             if not target_umo:
-                logger.info(
-                    "[OnlyYou] SURF share skipped: no ★L3 private session / "
-                    "allowed active group with proactive messages enabled"
+                logger.warning(
+                    "[OnlyYou] SURF share skipped: no eligible proactive target; "
+                    "skipped without fallback"
                 )
                 return False
 
@@ -3226,17 +4418,32 @@ class OnlyYouPlugin(Star):
                 f"《{getattr(video, 'title', '')}》"
                 f"({getattr(video, 'share_url', '')}) - {getattr(review, 'commentary', '')}"
             )
-            prompt = PROACTIVE_CHAT_PROMPT.format(
-                soul_name=soul.name,
-                soul_archetype=soul.archetype,
-                speaking_style=soul.speaking_style,
-                soul_summary=self._render_soul_summary(soul),
-                current_slot_title=str(getattr(current_slot, "title", "") or "刷视频"),
-                video_text=video_text,
+            target_info = await _resolve_proactive_target_info(self, soul, target_umo)
+            scene_anchor, portrait_block = await _build_target_scene_context(
+                self, soul, target_info
             )
-            msg = await _hub_call_text(
+            prompt = _format_proactive_prompt(
+                PROACTIVE_CHAT_PROMPT,
+                {
+                    "soul_name": soul.name,
+                    "soul_archetype": soul.archetype,
+                    "speaking_style": soul.speaking_style,
+                    "soul_summary": self._render_soul_summary(soul),
+                    "current_slot_title": str(
+                        getattr(current_slot, "title", "") or "刷视频"
+                    ),
+                    "video_text": video_text,
+                    "scene_anchor": scene_anchor,
+                    "portrait_block": portrait_block,
+                    "target_label": target_info.get("display_name") or target_umo,
+                },
+                scene_anchor=scene_anchor,
+                portrait_block=portrait_block,
+            )
+            raw_msg = await _hub_call_text(
                 self.model_hub, prompt, role="main", umo=target_umo, soul=soul
             )
+            msg = _parse_proactive_chat_output(raw_msg)
             if not msg:
                 return False
             audio_path = await self._maybe_synthesize_proactive(msg, soul)
@@ -3265,6 +4472,7 @@ class OnlyYouPlugin(Star):
             if sent:
                 shared_ids.add(video_id)
                 last_share_map[soul_id] = now
+                _record_proactive_target_sent(self, soul_id, target_umo, now)
                 logger.info(
                     f"[OnlyYou] SURF share sent to {target_umo} "
                     f"(video={video_id}, score={score})"
@@ -3361,6 +4569,11 @@ class OnlyYouPlugin(Star):
         v2.12: returns ``False`` when the extraction LLM call / JSON parse failed so
         ``SessionBuffer`` can keep exactly one retry batch instead of silently losing
         the evicted messages.
+
+        v3.4: after memory extraction, queue read-only portrait synthesis jobs
+        (``PortraitManager.note_overflow`` is pure in-memory counting and never
+        calls the LLM; each returned job runs as a strongly-tracked background
+        task so chat latency is unaffected).
         """
         soul = await self.soul_manager.resolve_soul(umo=umo, allow_llm_seed=False)
         await self.memory_manager.extract_memories_from_transcript(
@@ -3369,6 +4582,57 @@ class OnlyYouPlugin(Star):
             transcript_text=transcript,
             umo=umo,
         )
+        portrait_manager = getattr(self, "portrait_manager", None)
+        if portrait_manager is not None:
+            jobs: list[Any] = []
+            note = getattr(portrait_manager, "note_overflow", None)
+            if callable(note):
+                try:
+                    result = note(soul, umo, transcript)
+                    if inspect.isawaitable(result):
+                        result = await result
+                    if isinstance(result, list):
+                        jobs = result
+                except Exception as exc:  # noqa: BLE001 - portraits never block chat
+                    logger.warning(f"[OnlyYou] portrait note_overflow failed: {exc}")
+            runner = getattr(portrait_manager, "run_job", None)
+            if jobs and callable(runner):
+                for job in jobs:
+                    if not isinstance(job, dict):
+                        continue
+                    try:
+                        coro = runner(soul, job)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"[OnlyYou] portrait job start failed: {exc}")
+                        continue
+                    if not inspect.isawaitable(coro):
+                        continue
+                    try:
+                        task = asyncio.create_task(coro)
+                    except RuntimeError as exc:  # no running loop (shutdown/tests)
+                        try:
+                            coro.close()
+                        except Exception:  # pragma: no cover - defensive
+                            pass
+                        logger.debug(f"[OnlyYou] portrait job not scheduled: {exc}")
+                        continue
+                    tasks = getattr(self, "_portrait_tasks", None)
+                    if not isinstance(tasks, set):
+                        tasks = set()
+                        try:
+                            self._portrait_tasks = tasks
+                        except Exception:  # pragma: no cover - defensive
+                            pass
+                    tasks.add(task)
+
+                    def _discard_task(done_task: Any, bucket: set = tasks) -> None:
+                        bucket.discard(done_task)
+                        try:
+                            done_task.exception()
+                        except BaseException:  # noqa: BLE001 - cancelled / failed task
+                            pass
+
+                    task.add_done_callback(_discard_task)
         return not bool(getattr(self.memory_manager, "last_extraction_failed", False))
 
     @staticmethod
@@ -3543,7 +4807,8 @@ class OnlyYouPlugin(Star):
         self._last_message_tier[umo] = user.tier
 
         if user.tier == UserTier.L3_CORE and self.atmosphere_reader.is_private_event(event):
-            # Refresh insertion order so `_latest_l3_umo()` really returns the MRU chat.
+            # Track known ★L3 private chats (MRU) for diagnostics / legacy helpers;
+            # proactive routing no longer falls back to this cache.
             self._known_l3_umos.pop(user.global_uid, None)
             self._known_l3_umos[user.global_uid] = umo
             # v2.8: the ★L3 private target must survive a restart (one KV upsert per

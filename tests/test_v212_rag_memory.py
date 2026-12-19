@@ -627,7 +627,9 @@ class TestMemoryExtraction(MemoryRagTestBase):
         )
         assert [row["content"] for row in rows] == ["候选一", "候选二", "候选三"]
         assert rows[0]["memory_tier"] == MemoryTier.RECENT  # episode cannot directly be T3
-        assert rows[1]["memory_tier"] == MemoryTier.CORE    # profile + 9 can
+        # v3.4: the extraction model's user_tier=3 is never trusted; without a
+        # real per-Soul relation the writer is L1, so even profile+9 stays T2.
+        assert rows[1]["memory_tier"] == MemoryTier.RECENT
         assert rows[2]["memory_type"] == "state"
 
     async def test_prompt_contains_identity_block_and_existing_memories(self):

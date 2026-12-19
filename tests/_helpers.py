@@ -60,6 +60,7 @@ def load_plugin_modules():
     import OnlyYou.core.memory_manager as memory_manager
     import OnlyYou.core.model_hub as model_hub
     import OnlyYou.core.platform_bridge as platform_bridge
+    import OnlyYou.core.portrait_manager as portrait_manager
     import OnlyYou.core.provider_factory as provider_factory
     import OnlyYou.core.roguelite_deck as roguelite_deck
     import OnlyYou.core.runtime_state as runtime_state
@@ -86,6 +87,7 @@ def load_plugin_modules():
         memory_manager=memory_manager,
         model_hub=model_hub,
         platform_bridge=platform_bridge,
+        portrait_manager=portrait_manager,
         provider_factory=provider_factory,
         roguelite_deck=roguelite_deck,
         runtime_state=runtime_state,
@@ -552,6 +554,11 @@ class FakePlugin:
         # Per-Soul collections (real main.py uses ``dict[soul_id, ...]``).
         self._mused_busy_keys = {}
         self._mused_memory_ids = {}
+        # v3.4 Route-then-Write / portrait bookkeeping (same names as main.py).
+        self._recent_proactive_messages = {}
+        self._idle_roam_daily_counts = {}
+        self._proactive_target_last_ts = {}
+        self._proactive_target_daily_counts = {}
 
     async def _ensure_initialized(self):
         return None
@@ -671,11 +678,17 @@ async def build_fake_plugin(
     relation = mods.user_relation.UserRelationManager(db, platform_bridge, config)
     memory = mods.memory_manager.MemoryManager(db, hub, config)
     buffer = mods.context_budget.SessionBuffer(config)
+    portrait_manager = mods.portrait_manager.PortraitManager(
+        db, hub, config, user_relation=relation, session_buffer=buffer
+    )
+    if hasattr(relation, "set_portrait_manager"):
+        relation.set_portrait_manager(portrait_manager)
     budget = mods.context_budget.ContextBudgetManager(
         memory_manager=memory,
         session_buffer=buffer,
         plugin_config=config,
         soul_manager=soul_manager,
+        portrait_manager=portrait_manager,
     )
     pipeline = mods.surfing_pipeline.CyberSurfingPipeline(
         model_hub=hub,
@@ -715,6 +728,7 @@ async def build_fake_plugin(
         memory_manager=memory,
         session_buffer=buffer,
         context_budget=budget,
+        portrait_manager=portrait_manager,
         surfing_pipeline=pipeline,
         config_manager=config_manager,
         qzone_client=qzone_client,

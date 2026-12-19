@@ -25,6 +25,7 @@ import sys
 import time
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -762,6 +763,8 @@ class TestQzoneChatInjection(DatabaseAsyncTestCase):
             "你发了说说：「花了小半天总算把线稿收尾了」",
             key="tid1",
             detail="★L3 胡翔宇 评论：「快去休息」 → 你回复：「知道啦」",
+            target_uid="user-1",
+            is_public_self=True,
         )
         req = FakeRequest(prompt="在干嘛", system_prompt="# Persona Instructions\n\nold\n")
         idle_slot = make_slot(state=BotState.IDLE, action_type="IDLE_ROAM")
@@ -834,7 +837,7 @@ class QzonePipelineTestBase(DatabaseAsyncTestCase):
 
 
 class TestQzonePipelineDrafts(QzonePipelineTestBase):
-    async def test_four_source_types_and_fallbacks(self):
+    async def test_four_source_types_and_skip_without_fallback(self):
         plugin, _api = await self.build()
         pipeline = plugin.qzone_pipeline
         soul = await self.soul()
@@ -857,9 +860,11 @@ class TestQzonePipelineDrafts(QzonePipelineTestBase):
         assert draft["content"] == "午后晒着太阳，猫在旁边打呼。"
 
         # Requesting a source without material degrades to PERSONA_MOMENT and
-        # reports the *effective* source so the daily per-source guard stays sane.
+        # v3.4: missing material skips the post instead of fabricating prose.
         draft = await pipeline.draft_post(soul, run=None, source_type="BUSY_AFTERMATH")
-        assert draft["source_type"] == "PERSONA_MOMENT"
+        assert draft["content"] == ""
+        assert draft["skipped"] is True
+        assert draft["fallback"] is False
 
         # SURF_THOUGHT reads a high-score video from surfing_history.
         await self.db.execute(
@@ -877,15 +882,17 @@ class TestQzonePipelineDrafts(QzonePipelineTestBase):
             keywords="数电,备考",
             importance=6,
             memory_tier=2,
+            visibility="public_safe",
         )
         draft = await pipeline.draft_post(soul, source_type="MEMORY_ECHO")
         assert draft["source_type"] == "MEMORY_ECHO"
 
-        # LLM unavailable -> deterministic fallback text (never empty).
+        # LLM unavailable -> warn + skip, never fabricate fallback prose.
         pipeline.model_hub = StubModelHub(text_result="")
         draft = await pipeline.draft_post(soul, source_type="PERSONA_MOMENT")
-        assert draft["content"]
-        assert draft["fallback"] is True
+        assert draft["content"] == ""
+        assert draft["skipped"] is True
+        assert draft["fallback"] is False
 
     async def test_auto_source_is_weighted_across_available_material(self):
         """自动选源改为按权重随机，不再让「忙完」一票否决其它主题。"""
@@ -909,6 +916,7 @@ class TestQzonePipelineDrafts(QzonePipelineTestBase):
             keywords="数电,备考",
             importance=6,
             memory_tier=2,
+            visibility="public_safe",
         )
         pipeline.rng = random.Random(20261206)
         seen = {
@@ -943,6 +951,59 @@ class TestQzonePipelineDrafts(QzonePipelineTestBase):
         assert normalize("```\n今天好累啊\n```") == "今天好累啊"
         assert normalize("第一行\n第二行") == "第一行"
         assert normalize("   ") == ""
+
+
+class TestQzoneMemoryEchoIsolation(QzonePipelineTestBase):
+    async def test_only_public_safe_without_contact_names_is_eligible(self):
+        plugin, _api = await self.build()
+        pipeline = plugin.qzone_pipeline
+        await self.add_user("qqbot:20002", "胡翔宇", UserTier.L2_IMPORTANT)
+
+        # Private memory (even without a contact name) is never sampled.
+        await plugin.memory_manager.add_memory(
+            soul_id="soul_qz",
+            content="阿泽最近在准备数电考试",
+            keywords="数电,备考",
+            importance=6,
+            memory_tier=2,
+            user_id="qqbot:20002",
+            visibility="private",
+            source_umo="qq:FriendMessage:20002",
+        )
+        assert await pipeline._pick_memory_material("soul_qz") is None
+
+        # public_safe memory that contains a contact display name is rejected
+        # deterministically (content or keyword hit) with a warning.
+        await plugin.memory_manager.add_memory(
+            soul_id="soul_qz",
+            content="胡翔宇说周末要去看展",
+            keywords="看展",
+            importance=6,
+            memory_tier=2,
+            visibility="public_safe",
+        )
+        with mock.patch("OnlyYou.qzone.pipeline.logger.warning") as warning:
+            assert await pipeline._pick_memory_material("soul_qz") is None
+        assert any(
+            "contact name/alias detected" in str(call.args[0])
+            for call in warning.call_args_list
+        )
+        # No cross-user / private / public_safe fallback source material is offered.
+        assert await pipeline._auto_source_type("soul_qz", None, set()) == (
+            "PERSONA_MOMENT"
+        )
+
+        # A compliant public_safe memory becomes eligible.
+        await plugin.memory_manager.add_memory(
+            soul_id="soul_qz",
+            content="最近在学做咖喱，味道还不错",
+            keywords="咖喱,做饭",
+            importance=6,
+            memory_tier=2,
+            visibility="public_safe",
+        )
+        material = await pipeline._pick_memory_material("soul_qz")
+        assert material == {"memory_content": "最近在学做咖喱，味道还不错"}
 
 
 class TestQzonePublishGates(QzonePipelineTestBase):
@@ -1015,6 +1076,9 @@ class TestQzonePublishGates(QzonePipelineTestBase):
 
     async def test_run_idle_cycle_probability_and_disabled(self):
         plugin, _api = await self.build()
+        plugin.qzone_pipeline.model_hub = StubModelHub(
+            text_result="下午阳光不错，猫在旁边打呼。"
+        )
         soul = await self.soul()
         idle_slot = make_slot(state=BotState.IDLE, action_type="IDLE_ROAM")
         # Trigger probability 0 -> nothing published.
@@ -1082,6 +1146,7 @@ class TestQzonePublishGates(QzonePipelineTestBase):
     async def test_run_idle_cycle_publishes_via_onebot_without_cookie(self):
         plugin, _api = await self.build()
         pipeline = plugin.qzone_pipeline
+        pipeline.model_hub = StubModelHub(text_result="今晚月亮真好看。")
         soul = await self.soul()
         pipeline.client.credentials = QzoneCredentials()
         self.fake_client.onebot_publish_ok = True
@@ -1245,6 +1310,7 @@ class TestQzoneOwnPostComments(QzonePipelineTestBase):
             importance=6,
             memory_tier=2,
             user_id="qqbot:20002",
+            visibility="public_safe",
         )
         tid = (await pipeline.publish_post(soul, "线稿收尾了，手腕快断了"))["tid"]
         target = QzoneComment(

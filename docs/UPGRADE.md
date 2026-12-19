@@ -1,8 +1,8 @@
-# OnlyYou 生产升级与迁移指南 (v3.3)
+# OnlyYou 生产升级与迁移指南 (v3.4 待发布)
 
 > 适用对象：从 **v2.6.x ~ v3.3.0** 升级到 **v3.3.1** 的 AstrBot 部署（更早版本按同一流程升级，但旧行动卡 / 日程会在 v2.9 清理规则下被重抽或丢弃）。
 > 本文只写升级、迁移、校验、回滚与排障语义，不含真实服务器地址或密钥；命令中的 `$SERVER_IP`、`<数据目录>`、`/path/to/OnlyYou` 均为占位符。
-> 版本口径：插件 `v3.3.1`；Web API **36 条**（含 `settings/*` 三条）；控制台 **11 页**（含「设置」「表情包」）；角色卡 **10 分区 / 36 字段**。
+> 版本口径：当前插件版本 `v3.3.1`，当前分支已实现 v3.4 场景边界与只读画像（正式版本号待 release 提交）；Web API **36 条**（含 `settings/*` 三条）；控制台 **11 页**（含「设置」「表情包」）；角色卡 **10 分区 / 36 字段**。
 > **版本基线**：3.0.0 起以 Major 作为配置 / 交互破坏性变更的分界；`_conf_schema.json` 退场、Pages「设置」成为唯一配置入口的契约从该版本起正式生效。3.1.0 为 Minor：模型角色重排与模型页保存交互变化，旧配置自动迁移；3.2.0 为 Minor：赛博冲浪深度升级与私聊防抖，纯加法迁移；3.3.0 为 Minor：QQ 空间动态、按角色表情包、Agent 工具集与控制台/身份修复，纯加法迁移；3.3.1 为 Patch：修复工具历史导致的人设回退、收敛关系/记忆页平台范围，无数据库迁移；从 v3.2.x / v3.3.x 升级无需手工改库。从 v2.12.x 及更早升级会自动执行下表的旧配置迁移。
 
 ---
@@ -29,6 +29,10 @@
 | 14 | 旧 AstrBotConfig 非默认值 → `plugin_settings["runtime_config"]`（v3.0） | 首次启动且标记缺失 | `legacy_astrbot_config_migrated`（成功后写入；已由 Pages 保存的新值优先） |
 | 15 | 模型角色布局 v1：旧 `main`→`dialogue`、旧 `decision`→`main`（对话为根的中间布局） | 旧配置缺 `dialogue` | `model_role_layout_migrated_v1`（每个 Soul 全部成功才写入） |
 | 16 | 模型角色布局 v2：`main` 作为基模，`dialogue` / `decision` / `vision` 默认继承 `main` | 对话为根 / 中间布局 | `model_role_layout_migrated_v2`（每个 Soul 全部成功才写入） |
+| 17 | `memories` 补 `visibility` / `source_umo` 并按受众保守迁移旧记忆（v3.4） | 旧库缺列 / 未迁移 | `memory_visibility_migrated_v1`（带 `user_id` → `private`；无 `user_id` 的自身日常 → `public_safe`） |
+| 18 | `user_relations` 补 `tier_locked`（v3.4） | 旧库缺列 | 无（幂等 `ALTER TABLE`，默认 0） |
+| 19 | 新建 `portraits` 表（v3.4） | 旧库无表 | 无（幂等 `CREATE TABLE`；旧库无画像） |
+| 20 | `runtime_config` 补齐 v3.4 新字段默认值 | 首次加载新 Schema | 无（Schema 合并，已保存值优先） |
 
 **关键原则**：一次性 flag 只有在**全部条目迁移成功**后才写入；失败保留未写入状态并记 warning「下次启动重试」，迁移逻辑本身幂等（已迁移项跳过，不会重复插入）。
 
@@ -498,6 +502,19 @@ docker start astrbot
 - **范围收敛**：关系页平台下拉只显示当前角色 `bound_platforms`；记忆页用户筛选带 `soul_id`，仅显示当前角色关系用户。
 - **验证**：历史工具消息 / 真正 in-flight 工具轮两类回归；线上 `酒狐` 当前卡 + 原生旧 Persona 离线复现旧标记消失。详见 `tests/test_persona_takeover.py`。
 - **回滚**：代码级修复，无数据迁移。
+
+### 11.15 v3.4：跨场景边界治理与只读 AI 画像
+
+- **数据库迁移（自动、幂等）**：`memories` 增加 `visibility` / `source_umo` 并一次性保守回填（旧库带 `user_id` 的记忆 → `private`，`user_id` 为空的自身日常 → `public_safe`；flag `memory_visibility_migrated_v1`）；`user_relations` 增加 `tier_locked`；新建 `portraits` 表。启动时自动完成，无需手工改库；删除角色 / 删除关系档案 / 合并用户的画像级联与继承逻辑在运行期自动生效。回退旧版会忽略新列 / 新表，不丢既有数据；但已清除的画像不可恢复。
+- **配置新增（`runtime_config` 默认补齐）**：主动搭话组 `proactive_target_cooldown_minutes`（默认 180，0 = 不冷却）与 `proactive_target_daily_max`（默认 2，0 = 不限制）；关系组 `enable_ai_portraits`（默认开）、`portrait_user_min_turns`（15）、`portrait_group_min_turns`（25）、`portrait_update_cooldown_hours`（6）。另明确 `idle_roam_daily_max_count=0` = 不限次数，关闭主动搭话请把 `idle_roam_trigger_probability` 设为 0。
+- **行为变化（无明显迁移风险但可感知）**：
+  - `IDLE_ROAM` / 冲浪分享改为 Route-then-Write：先按目标池 LRU + 单目标冷却 / 日上限选目标，再生成文案；无合格目标记 warning 跳过，不再回退最近 ★L3。`MEMORY_MUSE` 只抽已选目标可见记忆，抽不到时跳过，不再改走 `PERSONA_TOPIC`。
+  - 记忆召回严格按场合过滤（私聊 / 群聊 / 空间 `public_safe` / Agent 工具）；旧记忆迁移后若过窄，可在记忆页确认归属或通过新对话重新提炼。空间自动发说说 `MEMORY_ECHO` 仅用 `public_safe` 且剔除联系人姓名 / 别名命中；模型失败或无合规素材时跳过，不再生成固定兜底文案。
+  - `BUSY_TASK` 中途打断的结算文案统一中性化，`completion_result` 与公共 Tier 1 记忆不再包含打断者姓名；打断者 `global_uid` 仅存于块的 `interrupted_by_uid`。
+  - 群聊关系 Prompt 对 L1/◆L2 使用中性社交说明，完整 ★L3 法则只在 1v1 或回复 ★L3 本人时注入；群聊 peers 不再带专属称呼 / 态度；管理员在 Pages 手动降级等级后由 `tier_locked` 固定，不再被自动管理员规则抬回 L3。
+  - Pages「关系与群聊」用户 / 群聊详情新增只读 AI 画像卡片，仅可清除；`users/list` 每项带 `portrait`，`users/update` 新增 `clear_user_portrait` / `clear_group_portrait`（必须带 `soul_id`），无画像写入接口。
+- **验证**：离线全量 unittest（含 `test_v216_*` 新增场景边界 / 画像用例）与 JS 语法检查；真机升级后确认 `plugin_settings["memory_visibility_migrated_v1"] == true`、`PRAGMA table_info(portraits)` 存在。
+- **回滚**：代码可回退（旧版忽略新增列 / 表 / 配置）；由于旧版不读 `visibility`，记忆召回会重新混用全部旧记忆。回滚前备份 `only_you.db`、`souls/` 与 `plugin_settings`。
 
 ---
 

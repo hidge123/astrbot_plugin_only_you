@@ -1889,7 +1889,10 @@ class TestBoundedScheduleMutatorDynamicBlocks(DynamicTimelineTestBase):
         assert self.settled
         settled_block, progress_pct, interrupted_by = self.settled[0]
         assert 0 < progress_pct < 100
-        assert interrupted_by == "核心用户"
+        # v3.4: the interrupt actor is recorded as global_uid (audit-only),
+        # never as the user's display name / nickname.
+        assert interrupted_by == "u-core"
+        assert settled_block.interrupted_by_uid == "u-core"
         assert settled_block.completion_result
         assert settled_block.busy_settled is True
         assert self.engine.is_valid_timeline(run)

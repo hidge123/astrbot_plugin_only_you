@@ -188,16 +188,24 @@ class TestContextPeersPerSoul(DatabaseAsyncTestCase):
         self.budget = budget
 
     async def test_peers_use_current_soul_relations(self):
+        await self.relation.update_user_details(
+            "u3", display_name="丙三", soul_id="soul-a"
+        )
+        u3_a = await self.relation.get_user("u3", soul_id="soul-a")
+        self.buffer.record_user_message(self.umo, u3_a, "丙三也来群里了")
         block_a = await self.budget._render_user_relation_context(
             self.umo, self.current_a, soul_id="soul-a"
         )
         block_b = await self.budget._render_user_relation_context(
             self.umo, self.current_b, soul_id="soul-b"
         )
-        assert "A-一" in block_a and "A-二" in block_a
-        assert "B-一" in block_b and "B-二" in block_b
-        assert "B-二" not in block_a
-        assert "A-二" not in block_b
+        # Current speaker nickname/attitude remain per-Soul; other speakers are
+        # scoped strictly to the current Soul and expose only display name + tier.
+        assert "A-一" in block_a and "B-一" in block_b
+        assert "丙三" in block_a
+        assert "丙三" not in block_b
+        assert "A-二" not in block_a and "A 二态度" not in block_a
+        assert "B-二" not in block_b and "B 二态度" not in block_b
 
     async def test_current_user_relation_fields_are_used(self):
         block_a = await self.budget._render_user_relation_context(

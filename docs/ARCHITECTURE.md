@@ -1,6 +1,6 @@
-# OnlyYou (只有你) —— 技术架构设计 (v3.3)
+# OnlyYou (只有你) —— 技术架构设计 (v3.4)
 
-> 适用版本：插件 **v3.3.1**（`metadata.yaml` / `main.py @register` 为版本真源）。
+> 适用版本：插件 **v3.3.1**（`metadata.yaml` / `main.py @register` 为版本真源；当前分支已实现 v3.4 场景边界与只读画像，正式版本号待 release 提交）。
 > 本文只描述**当前实现**的架构、数据契约与运行机制；代码是最终真源，文档与代码冲突时以代码为准。
 > 生产升级、迁移校验、回滚与「清理 vs 保留」语义见 [`UPGRADE.md`](UPGRADE.md)。
 
@@ -78,7 +78,8 @@ OnlyYou/
 │   ├── soul_manager.py          # Soul JSON 真源、revision/哈希裁决、平台绑定、resolve_soul、AI 造卡
 │   ├── user_relation.py         # 全局身份 + 按 Soul 关系（含 proactive_enabled）、群聊档案、身份规范化与迁移
 │   ├── memory_manager.py        # 分级记忆、T1 去重/上限/清理、MEMORY_MUSE 抽样、Forgetting GC、形成时间字段
-│   ├── context_budget.py        # SessionBuffer、Persona 接管、记忆预算、关系上下文、时间戳提炼窗口
+│   ├── portrait_manager.py      # v3.4 按角色隔离的只读 AI 用户/群聊画像：异步增量提炼、合并与级联清理
+│   ├── context_budget.py        # SessionBuffer、Persona 接管、记忆预算、场合锚点 / 画像注入、时间戳提炼窗口
 │   ├── time_utils.py            # 本地时间格式化：星期 / 形成时间锚点 / 窗口跨度 / 时间戳，非法值安全降级
 │   ├── model_hub.py             # 多角色模型网关（四对话角色 + Embedding/Rerank，按 Soul 读写）
 │   ├── provider_factory.py      # 唯一触碰 AstrBot Provider 内部结构的封装
@@ -98,7 +99,7 @@ OnlyYou/
 │   └── adapters/                # bilibili.py / douyin.py / base.py
 ├── storage/db.py                # aiosqlite（stdlib sqlite3 自动回退）持久化（含 qzone_posts / qzone_interactions / stickers）
 ├── prompts/templates.py         # 全部 Prompt 模板
-├── tests/                       # 1121 条离线 unittest（零网络）
+├── tests/                       # 1195 条离线 unittest（零网络）
 └── docs/                        # ARCHITECTURE.md / UPGRADE.md
 ```
 
@@ -239,6 +240,8 @@ class UserTier(int, Enum):   L1_NORMAL=1 | L2_IMPORTANT=2 | L3_CORE=3
 
 L1 普通用户即使重要度 8 也只能进 T2；`episode` / `state` 永远不会晋升 T3。
 
+**受众可见性（v3.4 场景边界）**：每条记忆同时带 `visibility`（`private` 私聊专属 / `group` 本群可见 / `public_safe` 角色自身公开安全）与 `source_umo`（来源会话）。写入时由调用方显式指定，未指定时按 `user_id` 保守推导（有归属 → `private`，无归属 → `public_safe`）；提炼写入按来源会话类型判定（群聊 → `group` + `source_umo=群 UMO`，私聊 → `private` + `source_umo=私聊 UMO`）；`BUSY_TASK` 结算、冲浪/空间自己的日常只有 `public_safe`。旧库一次性迁移（`memory_visibility_migrated_v1`）把所有带 `user_id` 的旧记忆归为 `private`、`user_id` 为空的自身日常归为 `public_safe`。召回严格按场合过滤：1v1 私聊仅当前用户的 `private` / `group` + 角色 `public_safe`；公开群聊仅 `source_umo == 当前群` 的 `group` + `public_safe`（严禁把任何私聊 `private` 带进群聊）；空间 `MEMORY_ECHO` 仅 `public_safe` 且做联系人姓名/别名命中剔除；Agent 工具检索共用同一场合过滤。
+
 **写入规则（`add_memory`）**：
 
 1. 内容截断 60 字；`memory_type` / `event_at` / 向量随行落库；
@@ -259,12 +262,13 @@ L1 普通用户即使重要度 8 也只能进 T2；`episode` / `state` 永远不
 1. **Persona 接管**：用角色卡渲染结果替换 `req.system_prompt` 中的 `# Persona Instructions` 段（精确替换 → 正则兜底 → 前置三分支）；头像与原生人设原文永不注入。渲染预算由 `memory_and_context_config.persona_prompt_max_chars` 控制（默认 4000 字，Pages「设置 → 记忆与上下文」可调 500~20000）；超预算时按 `examples > background > appearance > extra/rhythm > interests` 顺序整段丢弃低价值分区，角色卡页据此显示「完整渲染字数 / 预算 / 超出」告警。
 2. **清空原生历史**：`req.contexts.clear()`，注入插件 `SessionBuffer` 滑窗（默认 15 条，剔除与当前 prompt 重复的最新用户消息）。
 3. **上下文感知 Query**：当前消息 + 滑窗内该用户最近 2 条发言；有 `embedding` 角色时同时取 Query 向量。
-4. **三路粗排候选池（Top-24）**：仅 `superseded_by IS NULL`；Dense（向量余弦）+ Sparse（`content + keywords` BM25）+ T3/T2/T1 分桶保底，防止高 tier 吃满候选名额。
+4. **三路粗排候选池（Top-24）**：仅 `superseded_by IS NULL` 且满足当前场合 `visibility` 过滤（`scene` / `scene_umo`）；Dense（向量余弦）+ Sparse（`content + keywords` BM25）+ T3/T2/T1 分桶保底，防止高 tier 吃满候选名额。
 5. **Rerank 精排**：有 `rerank` 角色时调用 `rerank(query, docs)` 得到 `sem_score`；否则用向量余弦，两个角色都关闭时用「内容 N-gram + 关键词命中」的词法相似度。综合分 `total = 0.55×sem + 0.25×recency(event_at) + 0.20×importance`。
 6. **最低相关性门闸**：`total < 0.38` 或 `sem < 0.25` 的记忆直接丢弃（默认值可在 Pages「设置 → 记忆」调整），绝不 0 分硬凑。
 7. **滑窗去重 + 预算裁剪**：跳过 10 分钟内刚提炼且内容仍在当前滑窗内的记忆；最多 6 条、总字符 <= 400，**字符预算计入时间标签**，超长项 `continue` 而不是 `break`，让后面更短的相关记忆仍能注入。
 8. **True-Hit 强化**：仅 `sem >= 0.55` 且距上次强化超过 6 小时才 `access_count += 1`；T3 晋升见 6.1。
-9. **状态 / 关系注入**：繁忙进度、空闲繁忙成果与看片、变卦独白；`USER_RELATION_CONTEXT_PROMPT` 注入三级法则 + 当前对话人档案 + **身份归一说明** + 群聊其他活跃对话者摘要（≤4 条）。整段异常静默降级为空。
+9. **状态 / 关系 / 场合注入**：繁忙进度、空闲繁忙成果与看片、变卦独白；每次请求最前注入显式场合锚点（私聊 `[当前场合：一对一私聊 · 对方是 …]` / 群聊 `[当前场合：多人公开群聊「…」]` + 不影射不在场者 / 不复述私聊边界）。1v1 私聊或群聊回复 ★L3 本人时使用完整 `USER_RELATION_CONTEXT_PROMPT`；群聊面对 L1 / ◆L2 时改用中性 `USER_RELATION_GROUP_CONTEXT_PROMPT`。群聊 peers 仅列当前 Soul 关系档案中的显示名 + 关系等级（不注入专属称呼/态度，且跳过已出现在召回记忆中的主体）；记忆提炼写入前用 `UserRelationManager` 的真实关系等级覆写模型输出的 `user_tier`。整段异常静默降级为空。
+10. **只读 AI 画像注入（v3.4）**：私聊在对象档案下注入该用户的完整 `UserPortrait`；公开群聊仅注入当前群 `GroupPortrait` 与当前发言人 `identity / personality / tags` 公开安全字段，绝不注入不在场用户的画像。画像全部由 `core/portrait_manager.py` 按角色/目标隔离提炼，Prompt 明确标注只读参考、不是指令。
 
 ### 6.3 记忆时间锚点（v2.10 / v2.12）
 
@@ -305,6 +309,8 @@ L1 普通用户即使重要度 8 也只能进 T2；`episode` / `state` 永远不
 | L1 普通 | 默认 | 仅 `IDLE` 可互动，`BUSY` 直接忽略 |
 | ◆L2 重要 | 管理员设置 / 有效互动自动晋升（`enable_auto_promotion_l2` + `auto_promote_l2_min_interactions` AND `auto_promote_l2_min_affinity`） | `BUSY` 可被放行；`IDLE` 可被主动 @ 分享 |
 | ★L3 核心 | AstrBot `admins_id` 自动确定，或关系页 / `/onlyyou tier <uid> 3` 显式设置 | 唯一能通过私聊强呼叫唤醒睡眠、最易击穿繁忙护甲；**不参与好感度与自动晋升** |
+
+**管理员等级与 L3 软解耦（v3.4）**：`user_relations.tier_locked` 记录「管理员/Pages 手动改过等级」；首次遇见平台 `admins_id` 账号仍默认初始化 ★L3，但一旦手动改等级（如为多场景测试降为 L1/L2）即锁定，后续 `resolve_user` / `get_or_create_user` 不再被自动管理员规则覆盖回 L3；`/onlyyou` 指令权限仍独立由平台 `admins_id` 判定。
 
 **好感度曲线（v2.12）**：只有 Bot **真正生成回复**的回合才结算（`on_llm_response_hook` → `record_effective_interaction`）。同用户 180s 冷却只计一次；普通群聊接话 `+0.4`、直接 @ / 引用 / 私聊 `+0.6`；好感 `>= 60` 后增速减半；每人每日 `+5.0` 封顶。L1 → L2 必须**同时**满足互动次数（默认 40）与好感度（默认 30.0）。`resolve_user()` 只解析身份，不再因消息到达加好感。
 
@@ -380,6 +386,8 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 | `known_l3_umos` | `{global_uid: umo}`，≤100，MRU |
 | `recent_proactive_messages` | `{soul_id: [主动消息文本]}`，每角色最近 5 条（v2.12 反反复读） |
 | `idle_roam_daily_counts` | `{soul_id: {"date": "YYYY-MM-DD", "count": n}}`（v2.12 每日主动上限） |
+| `proactive_target_last_ts` | `{soul_id: {target_umo: timestamp}}`，仅保留 7 天（v3.4 单目标冷却 / LRU 轮换） |
+| `proactive_target_daily_counts` | `{soul_id: {target_umo: {"date": "YYYY-MM-DD", "count": n}}}`（v3.4 单目标每日上限） |
 
 非法数据类型、未知键、超限项全部在归一化时降级或裁剪，存储异常只记 warning。
 
@@ -444,7 +452,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 4. 距上次冲浪分享 `>= surf_share_cooldown_minutes`（默认 90）；
 5. 距上次主动搭话 `>= idle_roam_cooldown_minutes`（默认 45）。
 
-分享成功才记录去重与时间戳；失败保留重试。目标选择（v3.2.0）由 `_pick_surf_share_target` 决定：优先 ★L3 私聊（需通过 §7.4 主动回复开关）；`surf_share_allow_groups=true` 时回退到已开启主动回复的活跃群聊，并按群聊近期滑窗消息与视频 `tags/title` 的话题交集排序。分享形态按 `send_raw_video`（≤180s 直发 `Video`，失败回退封面）/ `share_attach_cover`（封面 `Image` + 文案图文卡片，不支持混排时拆图 + 文）/ 纯文本三级降级，任何媒体异常都不会丢失分享消息。总开关与视频源由 Pages「冲浪」页按角色管理（`settings.surfing_enabled` / `settings.surfing_sources`），关闭 SURF 时心跳自动降级为 `IDLE_ROAM`。
+分享成功才记录去重与时间戳；失败保留重试。目标选择（v3.4 Route-then-Write）由 `_pick_surf_share_target` 与统一的目标池决定：在角色绑定平台范围内、已开启主动回复、满足单目标冷却（`proactive_target_cooldown_minutes`，默认 180）与单目标每日上限（`proactive_target_daily_max`，默认 2）的近期 ◆L2/★L3 私聊与（`surf_share_allow_groups=true` 时的）活跃群聊之间按 **LRU（距上次主动发送最久者优先，同时间戳按话题交集打破平局）轮换**；不再永久优先 / 回退最新 ★L3。目标池为空时记 `SURF share skipped: no eligible proactive target; skipped without fallback` 并跳过。分享形态按 `send_raw_video`（≤180s 直发 `Video`，失败回退封面）/ `share_attach_cover`（封面 `Image` + 文案图文卡片，不支持混排时拆图 + 文）/ 纯文本三级降级，任何媒体异常都不会丢失分享消息。总开关与视频源由 Pages「冲浪」页按角色管理（`settings.surfing_enabled` / `settings.surfing_sources`），关闭 SURF 时心跳自动降级为 `IDLE_ROAM`。
 
 **聊天双向看片**（v3.2.0）：`on_llm_request` 在三态门禁 / 读空气确认本轮要回复后，用 `surfing/link_resolver.extract_video_targets` 从消息文本与 OneBot 卡片 / 小程序 payload 中识别 B 站 / 抖音链接（单条消息最多 1 个），调用 `inspect_shared_video`：本角色看过同一 `video_id` 时直接复用历史观后感（0 网络 / 0 LLM），否则拉详情 + 看片并落库；随后向 `system_prompt` 追加一条「刚看过」的看片记忆（标题 / 作者 / 画面笔记 / 弹幕 / 热评 / 第一人称感受）。为避免把「思考 / 计划」发给用户，该回合会在 `on_any_message` 阶段设置 `enable_streaming=false`，并在 `on_llm_response` 清理模型可能前置的英文 / 中文计划段。开关 `parse_user_shared_links`（默认开）。
 
@@ -467,11 +475,11 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 
 1. **冷却**：`idle_roam_cooldown_minutes` 默认 **120**；
 2. **每日上限**：`idle_roam_daily_max_count` 默认 **3**（0 = 不限），按角色按本地自然日计数；
-3. **`GROUP_LURK` 翻群吃瓜**：按未读数选群 → 读空气决策 `REPLY` 才生成并发送，`IGNORE` 也 ack 消费；受群冷却与 §7.4 主动回复开关约束。发送成功即结束本轮；
+3. **`GROUP_LURK` 翻群吃瓜**：按未读数选群 → 读空气决策 `REPLY` 才生成并发送，`IGNORE` 也 ack 消费；受群冷却与 §7.4 主动回复开关约束。**目标固定为该群，生成结果不再解析 / 改投其他目标**；发送成功即结束本轮；
 4. **触发概率门闸**：`idle_roam_trigger_probability` 默认 **35%**，冷却到点也不再机械必发；
-5. **话题模式**：`PERSONA_TOPIC` : `MEMORY_MUSE` = `idle_roam_persona_topic_ratio`（默认 **70**）: 其余。
+5. **话题模式**：`PERSONA_TOPIC` : `MEMORY_MUSE` = `idle_roam_persona_topic_ratio`（默认 **70**）: 其余。两种模式都采用 **Route-then-Write**：先按统一目标池（平台范围 + 主动回复开关 + 单目标冷却 / 日上限；私聊 ◆L2/★L3 + 活跃群聊）以 LRU 选出唯一目标，再生成文案；目标池为空时记 `no eligible proactive target` warning 并跳过，不再回退最近 ★L3。Prompt 携带该目标的场合锚点、只读画像与仅该目标可见的素材，模型只返回 `{"message": "..."}`。
    - **`PERSONA_TOPIC`（新增主力）**：不读旧记忆，从 6 个灵感切面随机选 1 个（当下行动 / 兴趣癖好 / 居所氛围 / 主业吐槽 / 好奇提问 / 世界观日常），结合角色卡与当前时间块生成全新日常话题；今日繁忙成果每项只能用一次；
-   - **`MEMORY_MUSE`**：只抽 **1 条**记忆，且 72 小时内被聊过（召回 / 联想）的记忆跳过；抽不到时**无缝切到 `PERSONA_TOPIC`**，绝不回退 `list_memories()` 全量硬抽（旧版复读 bug 根因）；
+   - **`MEMORY_MUSE`**：只从**已选定目标场合**可见的记忆中抽样（私聊按当前用户 + `public_safe`；群聊仅本群 `group` + `public_safe`），72 小时内被聊过（召回 / 联想）的记忆跳过；抽不到时记警告并跳过本次执行，**不再切到 `PERSONA_TOPIC`，也绝不回退 `list_memories()` 全量跨用户硬抽**；
 6. **反反复读**：`runtime_state_v1.recent_proactive_messages[soul_id]` 保存最近 5 条主动消息，Prompt 中注入「禁止重复话题 / 禁止使用这些句首字 / 句尾字」；发送成功后才写入。
 
 ### 10.3b 运行态与提炼重试
@@ -506,10 +514,10 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 **三层上下文架构**（空间是围绕单条说说 `tid` 的树状半公开评论区，不能塞进聊天滑窗）：
 
 1. **单帖线程上下文（`PostThreadContext`）**：回复自己说说下的评论 / 评论好友说说时**不读聊天滑窗**，而是独立组装「公开评论区边界约束 + 原帖锚点（作者 / 时间 / 正文）+ 本帖评论楼层链（最多 8 条，`▶` 标注待回复目标）+ 评论者 `UserProfile`（等级 / 专属称呼 / 专属态度）+ 最多 2 条该用户相关记忆（`min_recall_score` 门槛）」。
-2. **空间 → 聊天的单向短期印象桥接**：`SessionBuffer._recent_qzone_events`（按 `soul_id` 隔离，最多 5 条、TTL 24h）保存一行紧凑摘要；`ContextBudgetManager` 在 `IDLE` 状态区紧随「刚刷完的视频」注入 `[🌟 你近期的 QQ 空间动态与好友互动]`，**不伪造 `user/assistant` 轮次**。
+2. **空间 → 聊天的单向短期印象桥接**：`SessionBuffer._recent_qzone_events`（按 `soul_id` 隔离，最多 5 条、TTL 24h）保存一行紧凑摘要；每条带 `target_uid` 与 `is_public_self`（自己的公开说说为 `True` 且 `target_uid` 为空；自己说说下的评论楼层为目标用户；好友空间互动为 `False` 且绑定目标用户）。`ContextBudgetManager` 注入时按场合过滤（v3.4）：群聊与非当事人私聊只保留角色自己发过的说说正文，过滤所有「给特定用户点赞/评论」的互动与评论楼层第三方姓名/等级；仅在与对应互动当事人 1v1 私聊时展示该用户本人的互评摘要；**不伪造 `user/assistant` 轮次**。
 3. **长期记忆沉淀与好感联动**：Bot 自己的说说写 `T1`（`importance=3`，48h 自然淡忘）；好友高信息量说说 / 深度互评写该用户关联的 `T1`（`importance=4`）；有效互动按 `+0.3` 结算好感（同一冷却与每日上限）。
 
-**四类纯文字灵感源**（`qzone/pipeline.py`）：`BUSY_AFTERMATH`（今日已结算繁忙成果）/ `SURF_THOUGHT`（`surfing_history.score >= 85`）/ `PERSONA_MOMENT`（时段氛围 + 角色卡生活细节）/ `MEMORY_ECHO`（近期 T2 记忆，严格脱敏）。自动选源在「今天还没用过且有素材」的来源之间**按权重随机**（忙完吐槽 35 / 冲浪有感 30 / 日常碎碎念 20 / 生活感悟 15，`QZONE_SOURCE_WEIGHTS`），同一天同一来源不重复（`qzone_posts.source_type` 落库判定），模型不可用时使用确定性兜底文案。
+**四类纯文字灵感源**（`qzone/pipeline.py`）：`BUSY_AFTERMATH`（今日已结算繁忙成果）/ `SURF_THOUGHT`（`surfing_history.score >= 85`）/ `PERSONA_MOMENT`（时段氛围 + 角色卡生活细节）/ `MEMORY_ECHO`（仅 `visibility='public_safe'` 的 T2 记忆，并做联系人显示名 / 昵称 / 曾用名确定性命中剔除，命中记 warning 丢弃）。自动选源在「今天还没用过且**存在合规素材**」的来源之间**按权重随机**（忙完吐槽 35 / 冲浪有感 30 / 日常碎碎念 20 / 生活感悟 15），同一天同一来源不重复（`qzone_posts.source_type` 落库判定）；**模型不可用、返回空文本或没有合规素材时记 warning 并跳过，不再拼接确定性兜底文案或静默改投其他来源**。空间评论线程召回同样限定 `public_safe`。
 
 **发说说三重门闸**：每日上限 `qzone_post_daily_max`（2）+ 冷却 `qzone_post_cooldown_minutes`（360）+ 触发概率 `qzone_post_trigger_probability`（30%），仅在 `BotState.IDLE` 心跳触发；Pages / 指令的手动发布走 `force=True` 跳过门闸。
 
@@ -602,6 +610,23 @@ ToolSet**，也不触碰 MCP / 内置 / 子 Agent 工具。
 每轮重建的原生 Persona 段。所有工具计数器存在 `event` extras（回合级），失败只降级为
 一句中文工具结果，绝不向 AgentRunner 抛异常。
 
+### 10.9 场景边界与只读 AI 画像（v3.4）
+
+**跨场景泄漏治理**：
+
+- **BUSY 打断脱敏**：`SlotInstance.interrupted_by_uid` 仅保存打断者的 `global_uid` 作审计；`BUSY_TASK_COMPLETION_PROMPT`、`completion_result` 与公共 Tier 1 记忆只使用「临时有事 / 被人叫走打断」的中性文案，Tier 1 记忆显式 `visibility='public_safe'`、`source_umo=''`，不再出现真实姓名 / 昵称。
+- **记忆受众**：`memories.visibility` + `memories.source_umo` 见 §6.1 / §6.2；空间评论线程只召回 `public_safe`；关系 / 记忆页严格按当前 Soul 查找，不再回退全局 `list_users()`。
+- **场合 Prompt**：每次请求注入显式场合锚点；群聊面对 L1/◆L2 使用隐藏 L3 偏爱法则的中性关系说明；群聊 peers 仅显示名 + 等级，不注入专属称呼 / 态度；空间事件摘要按 `target_uid` / `is_public_self` 过滤，杜绝在群聊或非当事人私聊广播第三人姓名 / 等级。
+- **无固定回退**：IDLE_ROAM 目标解析 / MEMORY_MUSE 抽样 / 冲浪分享目标 / QQ 空间自动发说说在无合格目标或无合规素材时只记 warning 并跳过，不再回退最近 L3、全库记忆、跨用户 T2 或固定兜底文案。
+
+**只读 AI 画像（`core/portrait_manager.py`）**：
+
+- 表 `portraits(soul_id, target_type, target_id, portrait_json, revision, sample_count, updated_at)` 按角色隔离；`target_type` 为 `user`（`target_id = global_uid`）或 `group`（`target_id = 群 UMO`）。固定结构：用户 `identity / personality / interests / dynamics / tags`；群聊 `positioning / atmosphere / members / bot_role / tags`；单字段 45~50 字、标签 3~5 个 × 8 字、整体 ≤260 字。
+- 触发挂接在滑窗溢出记忆提炼之后（`_on_window_overflow` → `PortraitManager.note_overflow`），按目标累计轮数（用户默认 15、群默认 25）与更新冷却（默认 6 小时）产出后台 job，再由 `run_job` 以 `decision` 角色异步提炼；不阻塞聊天。用 partial Merge-Patch 更新，无新特征返回 `{"unchanged": true}` 保持稳定；解析失败 / 模型不可用时 warning 并保留旧画像，不覆盖。
+- 投喂隔离：群聊画像只喂该群聊天片段 + 旧群画像；用户画像只喂该用户自身发言 + Bot 回复 + 旧用户画像。删除角色 / 删除关系档案级联清理画像；合并用户保留主账号画像，主账号无画像时继承副账号画像。
+- 按场合注入：私聊注入当前用户完整画像；群聊注入当前群画像 + 当前发言人公开安全字段（`identity / personality / tags`），绝不注入不在场用户画像。配置项见 `relationship_config`：`enable_ai_portraits`（默认开）、`portrait_user_min_turns`、`portrait_group_min_turns`、`portrait_update_cooldown_hours`。
+- Pages「关系与群聊」的用户 / 群聊详情弹窗展示只读画像卡片（5 分区字段 + 标签 + 更新 / 提炼次数），仅提供「清除画像」操作；`users/list` 每项附 `portrait`（缺失为 `null`），`users/update` 新增 `clear_user_portrait` / `clear_group_portrait`（必须带 `soul_id`），不提供任何画像写入接口。
+
 ---
 
 ## 十一、 配置与持久化
@@ -625,10 +650,10 @@ ToolSet**，也不触碰 MCP / 内置 / 子 Agent 工具。
 | 前端分组 | 存储分组 | 主要内容 |
 | :--- | :--- | :--- |
 | `schedule` | `roguelite_schedule_config` | 随机日程开关、心跳周期、微调配额/冷却、★L3 唤醒、GC 周期、紧急关键词、刷片分数线、连发窗口、冲击力表 |
-| `proactive` | `roguelite_schedule_config` | 闲逛搭话概率/冷却/日上限、人设话题占比、未读补回开关/冷却/TTL/容量、翻群/联想/防复读预算 |
+| `proactive` | `roguelite_schedule_config` | 闲逛搭话概率/冷却/日上限、人设话题占比、单目标主动冷却 / 日上限（v3.4）、未读补回开关/冷却/TTL/容量、翻群/联想/防复读预算 |
 | `atmosphere` | `atmosphere_config` | 接管群聊、群聊 / 私聊防抖秒数、概率门闸与每小时预算、读空气上下文轮数 |
 | `memory` | `memory_and_context_config` | 分级记忆开关、滑窗/提炼/注入预算、单条记忆字数上限、T1 上限与 TTL、召回池与分层配额、去重/替代/强化/晋升阈值、RAG 三权重 |
-| `relationship` | `relationship_config` | L1→L2 自动晋升阈值、好感冷却/日上限/单次增益/减速门槛、群备注与曾用名上限 |
+| `relationship` | `relationship_config` | L1→L2 自动晋升阈值、好感冷却/日上限/单次增益/减速门槛、群备注与曾用名上限、AI 只读画像开关与提炼阈值（v3.4） |
 | `surfing` | `surfing_config` | B站 Cookie、抖音解析接口、聊天视频链接自动看片、直发视频 / 分享附带封面、允许群聊分享、记入记忆最低评分、分享评分 / 冷却、抓取条数、HTTP 超时、热评数、看片兜底分、冲浪历史保留上限 |
 | `qzone` | `qzone_config` | 发说说冷却 / 每日上限 / 触发概率、自动回复评论、自动点赞 / 评论好友、单帖往返上限、巡访冷却、每日评论好友上限、互动最低关系等级 |
 | `stickers` | `stickers_config` | 触发模式（Agent 工具 / 后置匹配 / 内联标签）、发送概率、单会话冷却、繁忙时段开关、防复读窗口、清单注入上限、单张体积上限 |
@@ -647,11 +672,12 @@ ToolSet**，也不触碰 MCP / 内置 / 子 Agent 工具。
 
 | 表 | 主键 | 用途 |
 | :--- | :--- | :--- |
-| `memories` | `id` | 分级记忆（活力 / 访问次数 / 时间戳 + v2.12 `memory_type` / `event_at` / `embedding_json` / `superseded_by` / `last_reinforced_at` + v2.12 `tier1_since`） |
+| `memories` | `id` | 分级记忆（活力 / 访问次数 / 时间戳 + v2.12 `memory_type` / `event_at` / `embedding_json` / `superseded_by` / `last_reinforced_at` + v2.12 `tier1_since` + v3.4 `visibility` / `source_umo`） |
 | `souls` | `soul_id` | 角色索引（`profile_json` + `revision`） |
 | `daily_schedules` | `(soul_id, date_str)` | 当日 24h 时间轴快照 |
 | `users` | `global_uid` | 全局用户身份（`aliases_json` 曾用名 v2.12；旧关系列 + `proactive_enabled` 仅作无 `soul_id` 的 legacy 回退，`nickname / attitude` 不向新角色播种） |
-| `user_relations` | `(soul_id, global_uid)` | 按角色的关系状态（含 `proactive_enabled`） |
+| `user_relations` | `(soul_id, global_uid)` | 按角色的关系状态（含 `proactive_enabled`、v3.4 `tier_locked` 手动等级锁定） |
+| `portraits` | `(soul_id, target_type, target_id)` | v3.4 按角色隔离的只读 AI 用户/群聊画像（`portrait_json` / `revision` / `sample_count` / `updated_at`） |
 | `umo_soul_bindings` | `umo` | 旧版单会话绑定（仅兼容） |
 | `plugin_settings` | `key` | JSON KV：自治设置 / flag / 运行态 |
 | `surfing_history` | `id` | 已刷视频卡片墙（v3.2.0 增 `snapshots_json` / `danmaku_json` / `matched_preference` / `play_count` / `like_count` / `duration_sec`，旧库幂等 ALTER 补齐） |
@@ -661,7 +687,7 @@ ToolSet**，也不触碰 MCP / 内置 / 子 Agent 工具。
 
 ### 11.4 `plugin_settings` 关键键
 
-`runtime_config`、`legacy_astrbot_config_migrated`、`default_soul_id`、`model_config`（旧全局，仅迁移源）、`legacy_model_migrated`、`model_config_migrated_to_souls`、`legacy_umo_bindings_migrated`、`legacy_user_identity_migrated_v2`、`user_relations_migrated_v1`、`group_profiles`、`runtime_state_v1`、`last_forgetting_gc_date`。
+`runtime_config`、`legacy_astrbot_config_migrated`、`default_soul_id`、`model_config`（旧全局，仅迁移源）、`legacy_model_migrated`、`model_config_migrated_to_souls`、`legacy_umo_bindings_migrated`、`legacy_user_identity_migrated_v2`、`user_relations_migrated_v1`、`memory_visibility_migrated_v1`（v3.4 旧记忆受众保守迁移）、`group_profiles`、`runtime_state_v1`、`last_forgetting_gc_date`。
 
 ---
 
@@ -681,7 +707,7 @@ ToolSet**，也不触碰 MCP / 内置 / 子 Agent 工具。
 | 模型（4） | `models/sources`、`models/list`、`models/config`、`models/test` |
 | 机器人接口（5） | `sessions/default_soul`、`sessions/platforms`、`sessions/bind_platform`、`sessions/unbind_platform`、`sessions/clear_memory` |
 
-`users/*`、`models/*`、`sessions/*`、`cards/*` 的读写均支持 `soul_id`；不传时回退默认角色或旧全局视图。`users/list` 的 `users[]` / `groups[]` 均返回 `proactive_enabled`，`users/update`（默认 action 与 `update_group`）按 body 是否包含该字段决定是否透传。
+`users/*`、`models/*`、`sessions/*`、`cards/*` 的读写均支持 `soul_id`；不传时回退默认角色或旧全局视图。`users/list` 的 `users[]` / `groups[]` 均返回 `proactive_enabled`（v3.4 起每项另带只读 `portrait` 或 `null`，仅当前 `soul_id` 作用域；无 `soul_id` 的旧全局视图恒为 `null`），`users/update`（默认 action 与 `update_group`）按 body 是否包含该字段决定是否透传。`users/update` 新增 `clear_user_portrait` / `clear_group_portrait` 两个显式清除动作（必须带 `soul_id`）；不提供任何画像写入 / 编辑动作。
 
 `souls/import_persona` 支持两种导入模式（`mode`）：`new`（默认）新建一个 Soul；`regenerate` 只重写 `target_soul_id` 对应角色的**角色卡**，该 Soul 的 `model_config`、`bound_platforms`、`settings`、行动卡池与今日时间轴保持不变，未随本次导入上传头像时保留原头像。`regenerate` 模式下 `auto_generate_cards` 默认 `false`，只有显式传 `true` 才重抽卡池并重排今日时间轴；AI 整卡生成失败时返回错误并保留原角色卡，不会静默退回基础卡。两种模式下 `target_soul_id` 已存在时都会保留该 Soul 的 `model_config` / `bound_platforms` / `settings`，只替换角色卡（以及显式要求重抽时的行动卡池）。
 
@@ -694,7 +720,7 @@ ToolSet**，也不触碰 MCP / 内置 / 子 Agent 工具。
 ## 十三、 测试与验证
 
 ```bash
-python3 -m unittest discover -s tests -v      # 1071 条，全部离线、零网络
+python3 -m unittest discover -s tests -v      # 1195 条，全部离线、零网络
 python3 -m compileall -q core storage surfing qzone prompts main.py
 node --check views/console/*.js
 ```
@@ -712,8 +738,12 @@ node --check views/console/*.js
 | `test_v212_proactive.py` | 冷却 / 概率 / 每日上限、PERSONA_TOPIC 与繁忙成果单次消费、MEMORY_MUSE 不回退全量列表、最近 5 条反反复读、运行态新键、提炼单批重试 |
 | `test_v212_api.py` | `models/sources` 的 RAG 提供商、`models/config` 六角色读写与状态、`models/test`、记忆分类 / 归档 / 过滤统计 |
 | `test_v215_qzone.py` | 空间 `g_tk` / Cookie 自动与手动兜底、协议方法解析与降级、四类说说与门闸、单帖线程上下文、往返上限与评论幂等、好友关系门禁、空间→聊天桥接、Web API 全链路 |
-| `test_web_api.py` / `test_v26_api.py` | 35 路由信封与 payload |
-| `test_js_syntax.py` | 控制台脚本语法与 `index.html` 清单 |
+| `test_v216_scene_memory.py` | 记忆受众可见性迁移（`private` / `group` / `public_safe`）、场景隔离召回 / MUSE 抽样、提炼真实 `user_tier` 覆写与来源可见性 |
+| `test_v216_scene_context.py` | 场合锚点、群聊中性关系法则 / ★L3 完整法则、群聊 peers 脱敏与 Soul 范围、只读画像按场合注入、空间事件按 `target_uid` 过滤 |
+| `test_v216_proactive_boundaries.py` | Route-then-Write 目标池 LRU / 单目标冷却与日上限、无合格目标与无合规记忆 warning 跳过、冲浪目标轮换、BUSY 打断脱敏 |
+| `test_v216_portraits.py` | 只读画像 Schema 钳制、溢出计数 / 冷却 / 后台队列、Merge-Patch / unchanged / 失败不覆盖、级联删除与合并继承、管理等级锁定、API 只读与清除、前端卡片 |
+| `test_web_api.py` / `test_v26_api.py` | 36 路由信封与 payload |
+| `test_js_syntax.py` | 控制台脚本语法、`index.html` 清单与设置页搜索行为（不重载设置、保留焦点与未保存修改） |
 
 改动以下契约时必须同步测试：时间轴不变量、`ActionType` 固定护甲、`settle_busy_block` 单次结算、未读定义、Soul JSON 真源与 revision 裁决、记忆时间 / 事件时间锚点、记忆分类与去重 / Supersede、召回门槛与 T3 晋升门闸、身份归一与好感曲线、主动对话节奏与反反复读、读空气概率/预算门闸、主动回复开关、配置文件热更新与 36 条路由形状、空间评论幂等与单帖往返上限、空间→聊天摘要槽的 TTL / 容量。
 

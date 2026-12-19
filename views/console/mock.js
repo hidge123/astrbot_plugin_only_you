@@ -1017,6 +1017,82 @@
           last_active_at: nowSeconds() - 86400 * 3
         }
       ],
+      /* 只读 AI 印象画像（按角色严格隔离：soul_id → target_type → target_id）。
+       * 与 relationships 一样只在当前角色作用域内展示；未命中的目标返回 null。 */
+      portraits: {
+        default_soul: {
+          user: {
+            core_tester: {
+              fields: {
+                identity: "在读大学生，最近在准备考研，晚上常上线",
+                personality: "嘴硬心软，表达直接，习惯用自嘲化解压力",
+                interests: "冰美式、射击游戏、深夜聊天；不太喜欢被催促",
+                dynamics: "把你当最信任的损友，嘴上嫌弃但遇事会护短",
+                tags: ["考研党", "冰美式", "夜猫子", "嘴硬心软"]
+              },
+              updated_at: nowSeconds() - 5400,
+              revision: 3,
+              sample_count: 46
+            },
+            l2_tester: {
+              fields: {
+                identity: "上班族，周五晚上固定和群友开黑",
+                personality: "爽快爱吐槽，输了游戏会甩锅但从不记仇",
+                interests: "射击游戏、柯基、夜宵；雷区是被放鸽子",
+                dynamics: "一起开黑互损的老熟人，说话可以没大没小",
+                tags: ["开黑搭子", "柯基", "夜宵"]
+              },
+              updated_at: nowSeconds() - 86400 * 2,
+              revision: 2,
+              sample_count: 23
+            }
+          },
+          group: {
+            "qq:GroupMessage:88481234": {
+              fields: {
+                positioning: "摸鱼闲聊群，晚上话题多集中在游戏和猫猫",
+                atmosphere: "轻松松弛，夜猫子多，喜欢互发表情包",
+                members: "老王和阿泽最活跃，蜜柑偶尔分享日常",
+                bot_role: "群里的气氛组，接梗不抢话，偶尔主动分享视频",
+                tags: ["摸鱼", "猫猫", "开黑", "夜猫子"]
+              },
+              updated_at: nowSeconds() - 3600,
+              revision: 2,
+              sample_count: 31
+            }
+          }
+        },
+        soul_xiaoman: {
+          user: {
+            l2_mikan: {
+              fields: {
+                identity: "在南京读研，最近在准备博物馆志愿讲解",
+                personality: "温柔细心，说话慢条斯理，遇到喜欢的事会兴奋",
+                interests: "博物馆、逛展、校园生活；不太喜欢太吵的环境",
+                dynamics: "把你当成最信任的学姐，遇到选择会先来问你",
+                tags: ["学姐", "博物馆", "慢热"]
+              },
+              updated_at: nowSeconds() - 86400,
+              revision: 1,
+              sample_count: 18
+            }
+          },
+          group: {
+            "telegram:GroupMessage:-100123456789": {
+              fields: {
+                positioning: "周末开黑群，固定周五晚上组队",
+                atmosphere: "节奏快，输赢都热闹，开黑前会互相约时间",
+                members: "老王是队长，蜜柑偶尔来凑人数",
+                bot_role: "被拉来补位的群友，跟着开黑顺便吐槽",
+                tags: ["开黑", "周末", "组队"]
+              },
+              updated_at: nowSeconds() - 7200,
+              revision: 1,
+              sample_count: 16
+            }
+          }
+        }
+      },
       /* v2.9：users 行 = 全局身份（global_uid / display_name / platform_ids）。
        * 其中的 tier / nickname / attitude / affinity / interaction_count 是 legacy 回退列，
        * 只在 users/list 不传 soul_id 的旧视图（记忆页关联用户下拉等）里使用；
@@ -2728,6 +2804,32 @@
     return map ? map[String(uid)] || null : null;
   }
 
+  /** 只读 AI 画像查询（按角色严格隔离）：未命中返回 null。 */
+  function portraitFor(soulId, targetType, targetId) {
+    var soulKey = String(soulId || "");
+    if (!soulKey) return null;
+    var bySoul = db.portraits && db.portraits[soulKey];
+    if (!bySoul || typeof bySoul !== "object") return null;
+    var bucket = bySoul[String(targetType || "")];
+    if (!bucket || typeof bucket !== "object") return null;
+    var portrait = bucket[String(targetId || "")];
+    if (!portrait || typeof portrait !== "object") return null;
+    return clone(portrait);
+  }
+
+  /** 删除单个只读 AI 画像（mock 仅支持清除动作）。 */
+  function deletePortrait(soulId, targetType, targetId) {
+    var soulKey = String(soulId || "");
+    var bySoul = db.portraits && db.portraits[soulKey];
+    if (!bySoul || typeof bySoul !== "object") return false;
+    var bucket = bySoul[String(targetType || "")];
+    if (!bucket || typeof bucket !== "object") return false;
+    var targetKey = String(targetId || "");
+    if (!Object.prototype.hasOwnProperty.call(bucket, targetKey)) return false;
+    delete bucket[targetKey];
+    return true;
+  }
+
   /** 把全局身份 + 指定角色关系行合成 UserProfile 形状（含 soul_id）。 */
   function composeScopedUser(identity, relation, soulId) {
     if (!identity) return null;
@@ -2748,6 +2850,8 @@
       proactive_enabled: rel.proactive_enabled !== false,
       platform_ids: Array.isArray(identity.platform_ids) ? identity.platform_ids.slice() : [],
       updated_at: rel.updated_at || identity.updated_at || 0,
+      /* 只读 AI 印象画像：按当前角色隔离，未生成时为 null */
+      portrait: portraitFor(soulId, "user", identity.global_uid),
       soul_id: String(soulId || "")
     });
   }
@@ -2771,6 +2875,7 @@
           proactive_enabled: identity.proactive_enabled !== false,
           platform_ids: Array.isArray(identity.platform_ids) ? identity.platform_ids.slice() : [],
           updated_at: identity.updated_at || 0,
+          portrait: null,
           soul_id: ""
         });
       });
@@ -2807,17 +2912,27 @@
   /** 按 Soul 过滤群聊档案（契约 §4.4）：bound_soul_id 命中，或 group.platform_id ∈ soul.bound_platforms。 */
   function groupsForSoul(soulId) {
     var key = String(soulId || "");
-    if (!key) return clone(db.groups);
+    if (!key) {
+      var legacyGroups = clone(db.groups);
+      legacyGroups.forEach(function (group) {
+        group.portrait = null;
+      });
+      return legacyGroups;
+    }
     var soul = findSoul(key);
     if (!soul) return [];
     ensureSoulV28Fields(soul);
     var boundPlatforms = soul.bound_platforms || [];
-    return clone(
+    var scopedGroups = clone(
       db.groups.filter(function (group) {
         if (String(group.bound_soul_id || "") === key) return true;
         return !!group.platform_id && boundPlatforms.indexOf(group.platform_id) >= 0;
       })
     );
+    scopedGroups.forEach(function (group) {
+      group.portrait = portraitFor(key, "group", group.umo);
+    });
+    return scopedGroups;
   }
 
   /** GET users/list（契约 §4.1）：users/counts/groups 均按 soul_id 过滤；回显 soul_id。 */
@@ -2904,6 +3019,31 @@
     delete db.windows[umo];
     delete db.sessionActivity[umo];
     return groupMutationResult({ deleted_umo: umo }, body.soul_id);
+  }
+
+  /* ---------------- 只读 AI 画像清除 action ---------------- */
+  function clearUserPortraitRecord(body, soulId) {
+    if (!soulId) throw new Error("清除用户画像需要指定角色 soul_id");
+    var uid = String(body.global_uid || "").trim();
+    if (!uid) throw new Error("用户账号 ID (global_uid) 不能为空");
+    deletePortrait(soulId, "user", uid);
+    return {
+      soul_id: soulId,
+      users: scopedUsers(soulId),
+      counts: userCountsFor(soulId),
+      groups: groupsForSoul(soulId)
+    };
+  }
+
+  function clearGroupPortraitRecord(body) {
+    var soulId = String(body.soul_id || "");
+    var umo = String(body.umo || "");
+    if (!soulId) throw new Error("清除群聊画像需要指定角色 soul_id");
+    if (!umo) throw new Error("群聊 UMO 不能为空");
+    var group = findGroupRecord(umo);
+    if (!group) throw new Error("群聊档案不存在：" + umo);
+    deletePortrait(soulId, "group", umo);
+    return groupMutationResult(null, soulId);
   }
 
   /* ---------------- v2.9 users/update：按角色作用域写身份 / 关系 ---------------- */
@@ -3146,6 +3286,9 @@
     var action = String(body.action || "update").toLowerCase();
     var soulId = String(body.soul_id || "");
     if (soulId && !findSoul(soulId)) throw new Error("角色不存在：" + soulId);
+    /* v2.16：只读 AI 画像仅允许清除，不提供任何写入 action */
+    if (action === "clear_user_portrait") return clearUserPortraitRecord(body, soulId);
+    if (action === "clear_group_portrait") return clearGroupPortraitRecord(body);
     /* v2.8：群聊档案维护 action（契约 §6.2 users/update） */
     if (action === "update_group") return updateGroupRecord(body);
     if (action === "clear_group_memory") return clearGroupMemoryRecord(body);

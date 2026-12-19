@@ -170,6 +170,8 @@ class TestProactivePace(ProactiveTestBase):
             idle_roam_trigger_probability=100,
             idle_roam_persona_topic_ratio=100,
             idle_roam_daily_max_count=0,
+            proactive_target_cooldown_minutes=0,
+            proactive_target_daily_max=0,
         )
         sent = await fake._run_idle_roam_action(self.soul, self.run, self.current_slot)
         assert sent is True
@@ -233,6 +235,8 @@ class TestPersonaTopic(ProactiveTestBase):
             idle_roam_trigger_probability=100,
             idle_roam_persona_topic_ratio=100,
             idle_roam_daily_max_count=0,
+            proactive_target_cooldown_minutes=0,
+            proactive_target_daily_max=0,
         )
         assert await fake._run_idle_roam_action(self.soul, self.run, self.current_slot) is True
         assert "回春丹" in self.hub.calls[0]["prompt"]
@@ -275,13 +279,15 @@ class TestPersonaTopic(ProactiveTestBase):
         assert fake._recent_proactive_messages[self.soul.soul_id][0] == "主动消息2"
 
 
-class TestMemoryMuseFallback(ProactiveTestBase):
-    async def test_no_memory_falls_back_to_persona_without_full_list_sweep(self):
+class TestMemoryMuseNoFallback(ProactiveTestBase):
+    async def test_no_memory_skips_without_persona_or_full_list_sweep(self):
         fake = self.make_fake(
             idle_roam_cooldown_minutes=0,
             idle_roam_trigger_probability=100,
             idle_roam_persona_topic_ratio=0,  # force MEMORY_MUSE first
             idle_roam_daily_max_count=0,
+            proactive_target_cooldown_minutes=0,
+            proactive_target_daily_max=0,
         )
 
         async def _explode(*args, **kwargs):
@@ -290,9 +296,9 @@ class TestMemoryMuseFallback(ProactiveTestBase):
         self.memory_manager.list_memories = _explode  # type: ignore[assignment]
         self.hub.json_results = [{"target": "PRIVATE_L3", "message": "发会儿呆"}]
         sent = await fake._run_idle_roam_action(self.soul, self.run, self.current_slot)
-        assert sent is True
-        assert "本次只从下面这一个灵感切面出发" in self.hub.calls[0]["prompt"]
-        assert "MEMORY_MUSE" not in self.hub.calls[0]["prompt"]
+        assert sent is False
+        assert self.hub.calls == []
+        assert self.bridge.sent == []
 
     async def test_cooled_down_memory_is_used_once(self):
         await self.memory_manager.add_memory(
@@ -307,6 +313,8 @@ class TestMemoryMuseFallback(ProactiveTestBase):
             idle_roam_trigger_probability=100,
             idle_roam_persona_topic_ratio=0,
             idle_roam_daily_max_count=0,
+            proactive_target_cooldown_minutes=0,
+            proactive_target_daily_max=0,
         )
         self.hub.json_results = [
             {"target": "PRIVATE_L3", "message": "突然想起你考科目二的事"},
@@ -316,9 +324,11 @@ class TestMemoryMuseFallback(ProactiveTestBase):
         assert "MEMORY_MUSE" in self.hub.calls[0]["prompt"]
         assert "科目二" in self.hub.calls[0]["prompt"]
         assert fake._mused_memory_ids[self.soul.soul_id]
-        # second tick: the only memory is in the rotation ring -> PERSONA_TOPIC
-        assert await fake._run_idle_roam_action(self.soul, self.run, self.current_slot) is True
-        assert "MEMORY_MUSE" not in self.hub.calls[1]["prompt"]
+        # second tick: the only memory is in the rotation ring -> v3.4 skips
+        # (never silently switches to PERSONA_TOPIC or samples globally).
+        assert await fake._run_idle_roam_action(self.soul, self.run, self.current_slot) is False
+        assert len(self.hub.calls) == 1
+        assert len(self.bridge.sent) == 1
 
 
 class TestRuntimeStateMaps(DatabaseAsyncTestCase):

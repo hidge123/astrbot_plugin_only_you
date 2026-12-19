@@ -57,6 +57,37 @@
   ];
   var ATTITUDE_MAX = 300;
   var L3_WARNING = "★L3 为管理员级，不参与好感度计算与自动晋升";
+  /* AI 印象画像（只读）：固定 5 个分区 + 标签芯片；仅提供清除动作，不提供写入。 */
+  var PORTRAIT_META = {
+    user: {
+      title: "AI 印象画像（只读）",
+      clearAction: "clear_user_portrait",
+      clearLabel: "清除画像",
+      tagsLabel: "印象标签",
+      empty:
+        "尚未生成 AI 印象画像：AI 会在与该用户的对话积累足够轮数后自动提炼并只读展示在这里，无法手动填写。",
+      labels: [
+        { key: "identity", label: "身份与近况" },
+        { key: "personality", label: "性格与表达风格" },
+        { key: "interests", label: "兴趣偏好与雷区" },
+        { key: "dynamics", label: "与当前角色的相处模式与边界" }
+      ]
+    },
+    group: {
+      title: "AI 印象画像（只读）",
+      clearAction: "clear_group_portrait",
+      clearLabel: "清除画像",
+      tagsLabel: "高频话题标签",
+      empty:
+        "尚未生成 AI 印象画像：AI 会在本群消息积累足够轮数后自动提炼并只读展示在这里，无法手动填写。",
+      labels: [
+        { key: "positioning", label: "群定位与常聊主题" },
+        { key: "atmosphere", label: "群聊氛围与节奏" },
+        { key: "members", label: "群内活跃生态印象" },
+        { key: "bot_role", label: "角色在群里的自然定位与插话分寸" }
+      ]
+    }
+  };
 
   var S = {
     app: null,
@@ -175,6 +206,141 @@
     );
   }
 
+  /** 归一化只读画像 payload：{ fields, updated_at, revision, sample_count }。 */
+  function normalizePortrait(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    var rawFields = raw.fields;
+    if (!rawFields || typeof rawFields !== "object" || Array.isArray(rawFields)) {
+      return null;
+    }
+    var fields = {};
+    Object.keys(rawFields).forEach(function (key) {
+      if (key === "tags") return;
+      fields[key] = rawFields[key] == null ? "" : String(rawFields[key]);
+    });
+    fields.tags = safeList(rawFields.tags)
+      .map(function (tag) {
+        return String(tag == null ? "" : tag).trim();
+      })
+      .filter(Boolean);
+    return {
+      fields: fields,
+      updated_at: num(raw.updated_at, 0),
+      revision: num(raw.revision, 0),
+      sample_count: num(raw.sample_count, 0)
+    };
+  }
+
+  /** 「AI 印象画像（只读）」卡片：空态 / 5 分区 + 标签芯片 / 右上角清除按钮。 */
+  function portraitCardHtml(kind, rawPortrait, targetId) {
+    var meta = PORTRAIT_META[kind] || PORTRAIT_META.user;
+    var portrait = normalizePortrait(rawPortrait);
+    var idAttr =
+      kind === "group"
+        ? ' data-umo="' + esc(targetId == null ? "" : targetId) + '"'
+        : ' data-uid="' + esc(targetId == null ? "" : targetId) + '"';
+    var head =
+      '<div class="rel-portrait-head">' +
+      '<div class="rel-portrait-title">' +
+      icon("spark", 13) +
+      "<span>" +
+      esc(meta.title) +
+      "</span>" +
+      '<span class="rel-portrait-badge" data-tip="由 AI 根据对话自主提炼：页面只读展示，只能清除后等待重新提炼">只读 · AI 自动提炼</span>' +
+      "</div>" +
+      '<button class="btn btn-outline btn-sm rel-portrait-clear" type="button" data-action="' +
+      meta.clearAction +
+      '"' +
+      idAttr +
+      (portrait ? "" : ' disabled data-tip="暂无 AI 印象画像可清除"') +
+      ">" +
+      icon("trash", 13) +
+      esc(meta.clearLabel) +
+      "</button></div>";
+    if (!portrait) {
+      return (
+        '<div class="rel-portrait-card is-empty" data-role="portrait-card" data-portrait-kind="' +
+        kind +
+        '">' +
+        head +
+        '<div class="rel-portrait-empty">' +
+        icon("info", 13) +
+        "<span>" +
+        esc(meta.empty) +
+        "</span></div></div>"
+      );
+    }
+    var fieldsHtml = meta.labels
+      .map(function (item) {
+        var value = String(
+          portrait.fields[item.key] == null ? "" : portrait.fields[item.key]
+        ).trim();
+        return (
+          '<div class="rel-portrait-field' +
+          (value ? "" : " is-empty") +
+          '" data-portrait-field="' +
+          esc(item.key) +
+          '">' +
+          '<span class="rel-portrait-label">' +
+          esc(item.label) +
+          "</span>" +
+          '<span class="rel-portrait-value">' +
+          esc(value || "—") +
+          "</span></div>"
+        );
+      })
+      .join("");
+    var tags = safeList(portrait.fields.tags);
+    var tagsHtml = tags.length
+      ? tags
+          .map(function (tag) {
+            return '<span class="tag rel-portrait-tag">' + esc(tag) + "</span>";
+          })
+          .join("")
+      : '<span class="text-xs muted">暂无标签</span>';
+    var metaHtml =
+      '<div class="rel-portrait-meta">' +
+      icon("clock", 12) +
+      "<span>更新于 " +
+      esc(fmtAgo(portrait.updated_at)) +
+      "</span>" +
+      "<span>· 第 " +
+      esc(portrait.revision) +
+      " 次提炼</span>" +
+      "<span>· 累计样本 " +
+      esc(portrait.sample_count) +
+      " 条</span></div>";
+    return (
+      '<div class="rel-portrait-card" data-role="portrait-card" data-portrait-kind="' +
+      kind +
+      '">' +
+      head +
+      '<div class="rel-portrait-grid">' +
+      fieldsHtml +
+      '<div class="rel-portrait-field is-full" data-portrait-field="tags">' +
+      '<span class="rel-portrait-label">' +
+      esc(meta.tagsLabel) +
+      "</span>" +
+      '<span class="rel-portrait-tags">' +
+      tagsHtml +
+      "</span></div></div>" +
+      metaHtml +
+      "</div>"
+    );
+  }
+
+  /** 清除画像后原位刷新详情弹窗里的只读卡片（不关闭弹窗 / 不丢未保存编辑）。 */
+  function refreshPortraitCard(kind, targetId, portrait) {
+    if (typeof document === "undefined") return;
+    var card = document.querySelector(
+      '#modal-root .modal-body [data-role="portrait-card"][data-portrait-kind="' +
+        kind +
+        '"]'
+    );
+    if (!card) return;
+    card.outerHTML = portraitCardHtml(kind, portrait, targetId);
+  }
+
   function findUser(uid) {
     var wanted = String(uid == null ? "" : uid);
     for (var i = 0; i < S.users.length; i++) {
@@ -239,6 +405,11 @@
       /* v2.11：主动回复开关必须随 group 档案一起保留，否则保存后重新打开弹窗/
          行标记会因字段丢失而回退成「开启」（normalize 白名单曾漏掉该字段）。 */
       proactive_enabled: proactiveEnabledOf(group),
+      /* 只读 AI 画像必须随 normalize 白名单保留，否则保存后重开弹窗会丢失画像。 */
+      portrait:
+        group.portrait && typeof group.portrait === "object" && !Array.isArray(group.portrait)
+          ? group.portrait
+          : null,
       window_count: num(group.window_count, 0),
       unread_count: num(group.unread_count, 0),
       last_active_at: num(group.last_active_at, 0)
@@ -1118,6 +1289,8 @@
         if (row && row.parentNode) row.parentNode.removeChild(row);
       } else if (action === "merge-account") {
         toggleInlineMergePanel(app, bodyEl, user);
+      } else if (action === "clear-user-portrait") {
+        confirmClearUserPortrait(user.global_uid);
       }
     });
   }
@@ -1325,7 +1498,8 @@
         "允许「" + esc(soulName) + "」主动回复 Ta",
         "关闭后：仍会正常回复 Ta 发来的私聊与 @，但不会再主动补回未读、发呆联想私聊或分享视频。只影响当前角色「" + esc(soulName) + "」。"
       ) +
-      "</div></div>";
+      "</div></div>" +
+      portraitCardHtml("user", user.portrait, user.global_uid);
     S.modalDirty = false;
     app.modal({
       title: "用户详情 · " + nameOf(user) + (soulName ? "（" + soulName + "）" : ""),
@@ -1447,6 +1621,46 @@
           app.closeModal("action");
           paint();
           app.toast("已移除当前角色「" + soulName + "」对用户「" + name + "」的关系档案");
+        }
+      })
+      .then(function () {
+        /* 结果已通过 toast 提示，无需额外处理 */
+      });
+  }
+
+  /** 清除当前角色的用户 AI 印象画像（只读画像的唯一写操作，带二次确认）。 */
+  function confirmClearUserPortrait(uid) {
+    var app = S.app;
+    if (!app) return;
+    var user = findUser(uid);
+    var name = user ? nameOf(user) : String(uid);
+    var soulName = currentSoulName() || "当前角色";
+    app
+      .confirm({
+        title: "清除 AI 印象画像",
+        message:
+          "确定清除当前角色「" +
+          soulName +
+          "」对用户「" +
+          name +
+          "」(" +
+          uid +
+          ") 的 AI 印象画像吗？" +
+          "清除后无法恢复，只能等待后续与该用户的对话积累后由 AI 重新提炼；" +
+          "关系等级、好感度、专属态度与记忆库不受影响。",
+        danger: true,
+        confirmLabel: "清除画像",
+        onConfirm: async function () {
+          var data = await app.apiPost(
+            "users/update",
+            scopeBody({ action: "clear_user_portrait", global_uid: uid })
+          );
+          applyUsersPayload(data);
+          var refreshed = findUser(uid);
+          if (refreshed) refreshed.portrait = null;
+          refreshPortraitCard("user", uid, null);
+          paint();
+          app.toast("已清除用户「" + name + "」的 AI 印象画像");
         }
       })
       .then(function () {
@@ -1671,6 +1885,7 @@
         "关闭后：仍会正常执行 @ / 唤醒的被动回复，但不再翻群吃瓜冒泡、主动分享视频或发呆联想冒泡。"
       ) +
       "</div>" +
+      portraitCardHtml("group", group.portrait, group.umo) +
       '<div class="rel-group-danger-hint">清空该群内存：只清该群的内存滑窗与未读队列，长期记忆与用户档案不受影响。移除群聊记录：会删除该群档案（下次收到群消息会重新记录）。</div>';
     app.modal({
       title: "群聊详情 · " + group.display_name,
@@ -1703,7 +1918,18 @@
             return saveGroupChanges(group.umo, modalApp, bodyEl);
           }
         }
-      ]
+      ],
+      onMount: function (bodyEl) {
+        bodyEl.addEventListener("click", function (event) {
+          var target = event.target;
+          if (!target || !target.closest) return;
+          var btn = target.closest("[data-action]");
+          if (!btn) return;
+          if (btn.getAttribute("data-action") === "clear-group-portrait") {
+            confirmClearGroupPortrait(group.umo);
+          }
+        });
+      }
     });
   }
 
@@ -1778,6 +2004,46 @@
           applyGroupsPayload(data);
           paint();
           app.toast("已清空群聊「" + name + "」的内存滑窗与未读");
+        }
+      })
+      .then(function () {
+        /* 结果已通过 toast 提示 */
+      });
+  }
+
+  /** 清除当前角色的群聊 AI 印象画像（只读画像的唯一写操作，带二次确认）。 */
+  function confirmClearGroupPortrait(umo) {
+    var app = S.app;
+    if (!app) return;
+    var group = findGroup(umo);
+    var name = group ? group.display_name : umo;
+    var soulName = currentSoulName() || "当前角色";
+    app
+      .confirm({
+        title: "清除 AI 印象画像",
+        message:
+          "确定清除当前角色「" +
+          soulName +
+          "」对群聊「" +
+          name +
+          "」(" +
+          umo +
+          ") 的 AI 印象画像吗？" +
+          "清除后无法恢复，只能等待本群消息积累后由 AI 重新提炼；" +
+          "群档案、长期记忆与用户关系不受影响。",
+        danger: true,
+        confirmLabel: "清除画像",
+        onConfirm: async function () {
+          var data = await app.apiPost(
+            "users/update",
+            scopeBody({ action: "clear_group_portrait", umo: umo })
+          );
+          applyGroupsPayload(data);
+          var refreshed = findGroup(umo);
+          if (refreshed) refreshed.portrait = null;
+          refreshPortraitCard("group", umo, null);
+          paint();
+          app.toast("已清除群聊「" + name + "」的 AI 印象画像");
         }
       })
       .then(function () {
