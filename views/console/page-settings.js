@@ -10,7 +10,8 @@
  *  - 左侧分组 Tab（日程 / 主动搭话 / 读空气 / 记忆 / 关系 / 冲浪 / 空间 / 表情包 / Agent 工具），支持 `#/settings?section=memory`
  *    深链（业务页页头的「设置」快捷入口通过 app.openSettings(section) 跳转）。
  *  - 每组内「常规配置」默认展开、「高级参数」默认折叠；可一键展开 / 折叠。
- *  - 顶部搜索框实时过滤字段（标题 / 键名 / 说明）。
+ *  - 顶部搜索框全局搜索所有设置条目（标题 / 键名 / 说明 / 分组名），
+ *    搜索时跨分组展示命中项，清空后回到当前分组。
  *  - 每个被改动的字段显示「已修改」小点与默认值对比；底部常驻保存条。
  *  - 「恢复本组默认」/「恢复全部默认」二次确认后生效。
  *  - 离开页面 / 切换角色 / 刷新时有未保存修改会触发 app 的 isDirty 守卫。
@@ -421,14 +422,16 @@
     );
   }
 
-  function fieldMatchesSearch(field, keyword) {
+  function fieldMatchesSearch(field, keyword, section) {
     if (!keyword) return true;
-    var haystack = [field.label, field.key, field.hint, field.unit || ""].join(" ").toLowerCase();
+    var parts = [field.label, field.key, field.hint, field.unit || ""];
+    if (section) parts.push(section.title || "", section.description || "");
+    var haystack = parts.join(" ").toLowerCase();
     return haystack.indexOf(keyword) >= 0;
   }
 
   function fieldHtml(section, field, keyword) {
-    if (!fieldMatchesSearch(field, keyword)) return "";
+    if (!fieldMatchesSearch(field, keyword, section)) return "";
     return (
       '<div class="settings-field' +
       (field.advanced ? " is-advanced" : "") +
@@ -451,7 +454,7 @@
     var regular = [];
     var advanced = [];
     (section.fields || []).forEach(function (field) {
-      if (!fieldMatchesSearch(field, keyword)) return;
+      if (!fieldMatchesSearch(field, keyword, section)) return;
       (field.advanced ? advanced : regular).push(field);
     });
     var html = "";
@@ -499,6 +502,7 @@
 
   function tabsHtml() {
     var sections = (S.data && S.data.sections) || [];
+    var searching = !!S.search.trim();
     return sections
       .map(function (section) {
         var changed = 0;
@@ -507,7 +511,7 @@
         });
         return (
           '<button class="settings-tab' +
-          (section.id === S.activeSection ? " is-active" : "") +
+          (!searching && section.id === S.activeSection ? " is-active" : "") +
           '" type="button" data-action="select-section" data-section="' +
           esc(section.id) +
           '">' +
@@ -522,11 +526,66 @@
       .join("");
   }
 
+  function globalSearchHtml(keyword) {
+    var sections = (S.data && S.data.sections) || [];
+    var groups = [];
+    var total = 0;
+    sections.forEach(function (section) {
+      var count = 0;
+      (section.fields || []).forEach(function (field) {
+        if (fieldMatchesSearch(field, keyword, section)) count += 1;
+      });
+      if (count > 0) {
+        groups.push({ section: section, count: count });
+        total += count;
+      }
+    });
+    if (!groups.length) {
+      return (
+        '<div class="card settings-section"><div class="card-body">' +
+        '<div class="empty"><div class="empty-title">没有匹配的配置项</div>' +
+        '<div class="empty-text">换个关键词，或清空搜索框查看全部分组。</div></div>' +
+        "</div></div>"
+      );
+    }
+    var html =
+      '<div class="card settings-search-summary"><div class="card-body tight">' +
+      '<div class="row wrap" style="gap:8px">' +
+      icon("search", 14) +
+      '<strong class="text-sm">全局搜索</strong>' +
+      '<span class="text-sm text-2">命中 ' +
+      total +
+      " 项 · 覆盖 " +
+      groups.length +
+      " 个分组</span>" +
+      '<span class="text-xs muted" style="flex:1;min-width:200px">点击左侧分组可退出搜索并查看该组全部配置。</span>' +
+      "</div></div></div>";
+    groups.forEach(function (group) {
+      var section = group.section;
+      html +=
+        '<div class="card settings-section mt-12" data-search-section="' +
+        esc(section.id) +
+        '"><div class="card-head"><div class="card-title">' +
+        icon(section.icon, 16) +
+        esc(section.title) +
+        '<span class="card-sub">' +
+        esc(section.description || "") +
+        "</span></div>" +
+        '<div class="card-actions"><span class="card-sub">本组命中 ' +
+        group.count +
+        ' 项</span></div></div><div class="card-body">' +
+        fieldsBlock(section, keyword) +
+        "</div></div>";
+    });
+    return html;
+  }
+
   function sectionHtml() {
     var section = sectionById(S.activeSection) || ((S.data && S.data.sections) || [])[0];
     if (!section) return '<div class="empty"><div class="empty-title">没有可配置的分组</div></div>';
     S.activeSection = section.id;
     var keyword = S.search.trim().toLowerCase();
+    if (keyword) return globalSearchHtml(keyword);
     return (
       '<div class="card settings-section"><div class="card-head"><div class="card-title">' +
       icon(section.icon, 16) +
@@ -561,6 +620,8 @@
     var main = container.querySelector(".settings-main");
     if (!main) return;
     main.innerHTML = sectionHtml();
+    var tabs = container.querySelector(".settings-tabs");
+    if (tabs) tabs.innerHTML = tabsHtml();
   }
 
   function buildHtml() {
@@ -582,7 +643,7 @@
     html +=
       '<div class="card settings-toolbar"><div class="settings-search">' +
       icon("search", 14) +
-      '<input class="input" type="search" data-role="settings-search" placeholder="搜索配置项（标题 / 键名 / 说明）" value="' +
+      '<input class="input" type="search" data-role="settings-search" placeholder="全局搜索所有配置项（标题 / 键名 / 说明 / 分组）" value="' +
       esc(S.search) +
       '" /></div>' +
       '<div class="settings-toolbar-hint">' +
@@ -692,6 +753,7 @@
       var action = actionEl.getAttribute("data-action");
       if (action === "select-section") {
         S.activeSection = actionEl.getAttribute("data-section") || S.activeSection;
+        if (S.search.trim()) S.search = "";
         paint(container, app);
       } else if (action === "toggle-advanced") {
         var sectionId = actionEl.getAttribute("data-section");

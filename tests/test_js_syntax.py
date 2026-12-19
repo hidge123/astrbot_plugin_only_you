@@ -199,6 +199,146 @@ vm.runInContext(src, sandbox);
         assert result.returncode == 0, result.stderr
         assert "SETTINGS_SEARCH_OK" in result.stdout, result.stdout
 
+    @unittest.skipUnless(NODE, "node is not installed; skipping settings global search behaviour check")
+    def test_settings_search_is_global_across_all_sections(self):
+        """搜索跨越所有设置分组，保留草稿，点击分组退出搜索。"""
+        harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const src = fs.readFileSync(process.argv[2], "utf8");
+const data = {
+  sections: [
+    {
+      id: "schedule",
+      title: "运行节奏",
+      icon: "calendar",
+      description: "日程与节拍",
+      fields: [
+        { key: "cat_setting", label: "猫猫设置", hint: "猫猫说明", type: "int", value: 1, default: 1, advanced: false }
+      ]
+    },
+    {
+      id: "memory",
+      title: "记忆与上下文",
+      icon: "memory",
+      description: "记忆预算",
+      fields: [
+        { key: "dog_setting", label: "狗狗设置", hint: "跨分组条目", type: "int", value: 2, default: 2, advanced: false },
+        { key: "fish_setting", label: "鱼鱼设置", hint: "高级条目", type: "int", value: 3, default: 3, advanced: true }
+      ]
+    }
+  ]
+};
+let apiGetCalls = 0;
+const app = {
+  async apiGet(path) {
+    apiGetCalls += 1;
+    if (path !== "settings/get") throw new Error("unexpected apiGet " + path);
+    return JSON.parse(JSON.stringify(data));
+  },
+  async apiPost() { return {}; },
+  async confirm() { return false; },
+  toast() {},
+  _renderTopbarIcons() {},
+  consumeSettingsSection() { return ""; }
+};
+const mainEl = { innerHTML: "" };
+const tabsEl = { innerHTML: "" };
+const container = {
+  innerHTML: "",
+  querySelector(sel) {
+    if (sel === ".settings-main") return mainEl;
+    if (sel === ".settings-tabs") return tabsEl;
+    return null;
+  },
+  querySelectorAll() { return []; },
+  closest() { return null; }
+};
+const sandbox = {
+  console,
+  setTimeout,
+  clearTimeout,
+  document: { createElement() { return { innerHTML: "", querySelector() { return null; }, firstChild: null }; } },
+  window: {}
+};
+sandbox.window = sandbox;
+sandbox.window.OY_ESC = function (s) { return String(s == null ? "" : s); };
+sandbox.window.icon = function () { return ""; };
+vm.createContext(sandbox);
+vm.runInContext(src, sandbox);
+(async () => {
+  const page = sandbox.window.OY_PAGES.settings;
+  await page.render(container, app);
+  if (apiGetCalls !== 1) throw new Error("initial apiGetCalls=" + apiGetCalls);
+  if (container.innerHTML.indexOf("猫猫设置") < 0) throw new Error("active section not rendered");
+  if (container.innerHTML.indexOf("狗狗设置") >= 0) throw new Error("non-active section rendered before search");
+  // 先改一个字段草稿
+  container.oninput({
+    target: {
+      getAttribute(name) {
+        if (name === "data-key") return "cat_setting";
+        if (name === "data-section") return "schedule";
+        return null;
+      },
+      type: "number",
+      value: "9"
+    }
+  });
+  const searchInput = {
+    type: "search",
+    value: "狗狗",
+    getAttribute(name) { return name === "data-role" ? "settings-search" : null; }
+  };
+  container.oninput({ target: searchInput });
+  if (apiGetCalls !== 1) throw new Error("global search reloaded data");
+  if (mainEl.innerHTML.indexOf("狗狗设置") < 0) throw new Error("global search missed other section field");
+  if (mainEl.innerHTML.indexOf("猫猫设置") >= 0) throw new Error("global search showed non-matching field");
+  if (mainEl.innerHTML.indexOf("全局搜索") < 0) throw new Error("global search summary missing");
+  if (mainEl.innerHTML.indexOf("记忆与上下文") < 0) throw new Error("global search section title missing");
+  if (mainEl.innerHTML.indexOf("鱼鱼设置") >= 0) throw new Error("advanced non-matching field shown");
+  // 分组标题也参与检索：搜「记忆」应命中该组所有条目
+  searchInput.value = "记忆";
+  container.oninput({ target: searchInput });
+  if (mainEl.innerHTML.indexOf("狗狗设置") < 0 || mainEl.innerHTML.indexOf("鱼鱼设置") < 0) {
+    throw new Error("section title search did not include all section fields");
+  }
+  // 回到字段搜索，未保存草稿仍在
+  searchInput.value = "猫猫";
+  container.oninput({ target: searchInput });
+  if (!mainEl.innerHTML.includes('value="9"')) throw new Error("unsaved draft lost during global search");
+  if (searchInput.value !== "猫猫") throw new Error("search input value changed");
+  // 点击分组 Tab 退出搜索并切到该组
+  const actionEl = {
+    getAttribute(name) {
+      if (name === "data-action") return "select-section";
+      if (name === "data-section") return "memory";
+      return null;
+    }
+  };
+  container.onclick({ target: { closest() { return actionEl; } } });
+  if (container.innerHTML.indexOf("狗狗设置") < 0) throw new Error("tab click did not switch section");
+  if (container.innerHTML.indexOf("settings-search-summary") >= 0) throw new Error("tab click did not clear search");
+  if (container.innerHTML.indexOf('data-role="settings-search"') < 0 || container.innerHTML.indexOf('value=""') < 0) {
+    throw new Error("tab click did not reset search input");
+  }
+  process.stdout.write("SETTINGS_GLOBAL_SEARCH_OK");
+})().catch((err) => { console.error(String((err && err.stack) || err)); process.exit(1); });
+"""
+        fd, path = tempfile.mkstemp(suffix=".js")
+        try:
+            os.write(fd, harness.encode("utf-8"))
+            os.close(fd)
+            result = subprocess.run(
+                [NODE, path, os.path.join(CONSOLE_DIR, "page-settings.js")],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        finally:
+            os.unlink(path)
+        assert result.returncode == 0, result.stderr
+        assert "SETTINGS_GLOBAL_SEARCH_OK" in result.stdout, result.stdout
+
     def test_relations_platform_options_only_use_current_soul_bindings(self):
         """用户详情的平台下拉不能列出当前角色未绑定的机器人接口。"""
         with open(

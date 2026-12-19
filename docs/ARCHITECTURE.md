@@ -743,7 +743,7 @@ node --check views/console/*.js
 | `test_v216_proactive_boundaries.py` | Route-then-Write 目标池 LRU / 单目标冷却与日上限、无合格目标与无合规记忆 warning 跳过、冲浪目标轮换、BUSY 打断脱敏 |
 | `test_v216_portraits.py` | 只读画像 Schema 钳制、溢出计数 / 冷却 / 后台队列、Merge-Patch / unchanged / 失败不覆盖、级联删除与合并继承、管理等级锁定、API 只读与清除、前端卡片 |
 | `test_web_api.py` / `test_v26_api.py` | 36 路由信封与 payload |
-| `test_js_syntax.py` | 控制台脚本语法、`index.html` 清单与设置页搜索行为（不重载设置、保留焦点与未保存修改） |
+| `test_js_syntax.py` | 控制台脚本语法、`index.html` 清单与设置页全局搜索行为（跨分组检索、不重载设置、保留焦点与未保存修改） |
 
 改动以下契约时必须同步测试：时间轴不变量、`ActionType` 固定护甲、`settle_busy_block` 单次结算、未读定义、Soul JSON 真源与 revision 裁决、记忆时间 / 事件时间锚点、记忆分类与去重 / Supersede、召回门槛与 T3 晋升门闸、身份归一与好感曲线、主动对话节奏与反反复读、读空气概率/预算门闸、主动回复开关、配置文件热更新与 36 条路由形状、空间评论幂等与单帖往返上限、空间→聊天摘要槽的 TTL / 容量。
 
