@@ -126,6 +126,23 @@ class TestMigrationAndHotUpdate(ConfigManagerTestBase):
         assert manager.get("send_raw_video") is False
         assert manager.get("douyin_api_base") == "https://x.test"
 
+    async def test_decision_reply_threshold_updates_without_reload(self):
+        plugin, _api = await self.build()
+        manager = plugin.config_manager
+        assert manager.get("decision_reply_threshold") == 0.5
+        await manager.save(
+            {"section": "atmosphere", "values": {"decision_reply_threshold": 0.75}}
+        )
+        assert plugin.config["atmosphere_config"]["decision_reply_threshold"] == 0.75
+        assert plugin.model_hub._decision_reply_threshold() == 0.75
+        await manager.save(
+            {"section": "atmosphere", "values": {"decision_reply_threshold": 2}}
+        )
+        assert manager.get("decision_reply_threshold") == 1.0
+        assert plugin.model_hub._decision_reply_threshold() == 1.0
+        await manager.reset({"section": "atmosphere"})
+        assert plugin.model_hub._decision_reply_threshold() == 0.5
+
     async def test_reset_all_restores_defaults(self):
         plugin, _api = await self.build()
         await plugin.config_manager.save(

@@ -13,9 +13,11 @@
  *
  * 页面结构：基础卡片 —— 主模型（基模·必填）/ 对话 / 决策·读空气 / 视频解析 + 语音 TTS。
  * 聊天卡：模型来源模式下拉（独立配置 / 继承自主模型；决策与视觉还可继承对话模型）+「独立配置」时
- *   展开自己的提供商源与模型选择器、「继承」时折叠并展示父角色 source_id / model 快照；
+ *   展开自己的提供商源与模型选择器（模型只从 AstrBot 该源已配置模型中选择，参数与平台一致）、
+ *   「继承」时折叠并展示父角色 source_id / model 快照；
  *   状态灯按后端 status.configured / inherited / inherit_from 渲染；每张卡带测试按钮。
  * TTS 卡：来源分段（关闭 / 提供商源 / AstrBot TTS）+ 音源 / 模型 / 音色 + 概率 / 范围 / 双发 + 试听。
+ * 决策判断阈值统一在「设置 → 读空气与防抖」配置，模型页不再提供阈值滑杆。
  * 底部固定保存栏 → POST models/config（payload 携带 inherit 与 inherit_from）。
  *
  * 注册：window.OY_PAGES.models = { id, title, icon, render(container, ctx), destroy() }
@@ -25,15 +27,6 @@
 
   var CHAT_ROLES = ["main", "dialogue", "decision", "vision"];
   var DECISION_MODES = ["chat", "judge"];
-  var DECISION_MODEL_SUGGESTIONS = [
-    "~typesafe/jev-latest",
-    "typesafe/jev-1.14",
-    "openai/gpt-6-luna-decisions",
-    "cloudflare/clef",
-    "liquid/d1",
-    "microsoft/microsoft-decision-1.1",
-    "upstage/solar-decide"
-  ];
   var ROLE_META = {
     main: {
       name: "主模型",
@@ -51,7 +44,7 @@
       name: "决策模型",
       desc: "读空气 / 是否接话",
       icon: "activity",
-      help: "只做群聊读空气判断。默认继承主模型，也可独立配置通用聊天模型（输出 JSON 判定）；判断模型是可选模式，需先选择提供商源并填写判断模型名（如 ~typesafe/jev-latest），切换后不会自动改你的源或模型。"
+      help: "只做群聊读空气判断。默认继承主模型，也可独立配置通用聊天模型（输出 JSON 判定）；判断模型（Jev / Decisions API）需从 AstrBot 提供商源已配置的模型中选择，回复阈值统一在「设置 → 读空气与防抖」配置。"
     },
     vision: {
       name: "视频解析模型",
@@ -63,7 +56,7 @@
       name: "语音 TTS",
       desc: "语音合成 / 主动分享语音",
       icon: "volume",
-      help: "插件自主 TTS：提供商源模式自建 openai_tts_api 实例；AstrBot TTS 模式复用平台已有 TTS 提供商。"
+      help: "插件自主 TTS：提供商源模式自建 openai_tts_api 实例（模型只可从该源在 AstrBot 中配置的模型选择）；AstrBot TTS 模式复用平台已有 TTS 提供商。"
     },
     embedding: {
       name: "向量模型 (Embedding)",
@@ -125,13 +118,12 @@
     cfg: null,
     savedCfg: null,
     status: {},
-    candidates: {},
+    sourceModels: {},
     busy: false,
     /* #7：文本输入只有 change / blur / Enter / 「应用」才保存 */
     pendingRoles: {},
     saveStates: {},
-    saveErrors: {},
-    candidateExpanded: {}
+    saveErrors: {}
   };
 
   /* ------------------------------------------------------------------ *
@@ -265,10 +257,9 @@
     raw = raw && typeof raw === "object" ? raw : {};
     var mode = str(raw.mode) || "chat";
     if (DECISION_MODES.indexOf(mode) < 0) mode = "chat";
-    var threshold = clamp(num(raw.threshold, 0.5), 0, 1);
     var endpoint = str(raw.endpoint);
     if (endpoint && !/^https?:\/\//i.test(endpoint)) endpoint = "";
-    return { mode: mode, threshold: threshold, endpoint: endpoint };
+    return { mode: mode, endpoint: endpoint };
   }
 
   function normalizeConfig(raw) {
@@ -278,7 +269,6 @@
     var decisionBase = normalizeChatRole("decision", raw.decision);
     var decisionExtra = normalizeDecisionFields(raw.decision);
     decisionBase.mode = decisionExtra.mode;
-    decisionBase.threshold = decisionExtra.threshold;
     decisionBase.endpoint = decisionExtra.endpoint;
     var tts = raw.tts && typeof raw.tts === "object" ? raw.tts : {};
     var ttsMode = str(tts.mode) || "off";
@@ -376,13 +366,16 @@
           tip:
             (info.label || "") +
             (info.model ? " · " + str(info.model) : "") +
-            (info.endpoint ? " · " + str(info.endpoint) : "")
+            (info.endpoint ? " · " + str(info.endpoint) : "") +
+            (info.threshold == null
+              ? ""
+              : " · 阈值 " + Math.round(num(info.threshold, 0) * 100) + "%")
         };
       }
       return {
         cls: "light-err",
         text: "判断模型未就绪",
-        tip: info.label || "请选择提供商源并填写判断模型"
+        tip: info.label || "请选择提供商源并从 AstrBot 已配置模型中选择判断模型"
       };
     }
     if (info.configured === false || info.mode === "unconfigured") {
@@ -455,6 +448,92 @@
   /* ------------------------------------------------------------------ *
    * 聊天角色卡片
    * ------------------------------------------------------------------ */
+  function modelsForSource(sourceId) {
+    var list = S.sourceModels[str(sourceId)];
+    return Array.isArray(list) ? list : [];
+  }
+
+  function isConfiguredModel(sourceId, model) {
+    sourceId = str(sourceId);
+    model = str(model);
+    if (!sourceId || !model) return false;
+    return modelsForSource(sourceId).some(function (item) {
+      return str(item && item.model) === model;
+    });
+  }
+
+  function modelOptionsHtml(sourceId, currentModel, emptyLabel) {
+    var sid = str(sourceId);
+    var current = str(currentModel);
+    var list = modelsForSource(sid);
+    var html = "";
+    if (!sid) {
+      return '<option value="">' + esc(emptyLabel || "— 请先选择提供商源 —") + "</option>";
+    }
+    if (!list.length) {
+      if (current) {
+        return (
+          '<option value="' +
+          esc(current) +
+          '" selected>' +
+          esc(current) +
+          "（未在 AstrBot 配置）</option>"
+        );
+      }
+      return '<option value="">— 该提供商源尚未配置模型 —</option>';
+    }
+    if (!current) {
+      html += '<option value="">' + esc(emptyLabel || "— 选择模型 —") + "</option>";
+    }
+    var matched = false;
+    list.forEach(function (item) {
+      var model = str(item && item.model);
+      if (!model) return;
+      var badges = [item.enable ? "已启用" : "未启用"];
+      var modalities = Array.isArray(item.modalities) ? item.modalities : [];
+      if (modalities.indexOf("image") >= 0) badges.push("视觉");
+      if (model === current) matched = true;
+      html +=
+        '<option value="' +
+        esc(model) +
+        '"' +
+        (model === current ? " selected" : "") +
+        ">" +
+        esc(model + " · " + badges.join(" / ")) +
+        "</option>";
+    });
+    if (current && !matched) {
+      html +=
+        '<option value="' +
+        esc(current) +
+        '" selected>' +
+        esc(current) +
+        "（未在 AstrBot 配置）</option>";
+    }
+    return html;
+  }
+
+  function modelPickerHintHtml(sourceId, currentModel) {
+    var sid = str(sourceId);
+    if (!sid) {
+      return '<div class="field-help">选择提供商源后，只能从该源在 AstrBot 中已配置的模型里选择。</div>';
+    }
+    var lines = [];
+    if (!modelsForSource(sid).length) {
+      lines.push(
+        '<div class="field-help warn-text">该提供商源尚未在 AstrBot 中配置任何模型，请先到 AstrBot WebUI → 服务提供商中添加。</div>'
+      );
+    } else if (currentModel && !isConfiguredModel(sid, currentModel)) {
+      lines.push(
+        '<div class="field-help warn-text">当前模型未在 AstrBot 中配置，仅保留旧配置，请重新选择。</div>'
+      );
+    }
+    lines.push(
+      '<div class="field-help">仅可选择 AstrBot 提供商源中已配置的模型；调用参数与平台配置保持一致。</div>'
+    );
+    return lines.join("");
+  }
+
   function roleControlsHtml(role) {
     var cfg = S.cfg[role] || {};
     return (
@@ -464,85 +543,15 @@
       '" data-model-field="source_id">' +
       sourceOptionsHtml(cfg.source_id, true) +
       "</select></div>" +
-      '<div class="field mt-12"><span class="field-label">模型名</span>' +
-      '<div class="row">' +
-      '<input class="input grow" type="text" data-model-role="' +
+      '<div class="field mt-12"><span class="field-label">模型</span>' +
+      '<select class="select" data-model-role="' +
       role +
-      '" data-model-field="model" value="' +
-      esc(cfg.model) +
-      '" placeholder="例如：deepseek-chat" />' +
-      '<button class="btn btn-outline btn-sm" type="button" data-action="pull-models" data-role-key="' +
-      role +
-      '">' +
-      icon("refresh", 13) +
-      "拉取</button></div>" +
-      '<div class="row wrap mt-4" data-role="candidates-' +
-      esc(role) +
-      '">' +
-      candidatesHtml(role) +
-      "</div></div>"
+      '" data-model-field="model">' +
+      modelOptionsHtml(cfg.source_id, cfg.model, "— 选择模型 —") +
+      "</select>" +
+      modelPickerHintHtml(cfg.source_id, cfg.model) +
+      "</div>"
     );
-  }
-
-  function candidatesHtml(role) {
-    var models = S.candidates[role];
-    if (!Array.isArray(models)) return "";
-    if (!models.length) {
-      return '<span class="hint">没有拉取到候选模型，请手动输入模型名。</span>';
-    }
-    var current = S.cfg[role] ? String(S.cfg[role].model || "") : "";
-    /* #24：随模型输入框关键词实时过滤；默认只渲染前 40 个并准确说明总数。 */
-    var keyword = current.trim().toLowerCase();
-    var all = models.filter(function (item) {
-      var model = str(item && item.model);
-      if (!model) return false;
-      return !keyword || model.toLowerCase().indexOf(keyword) >= 0;
-    });
-    var expanded = !!S.candidateExpanded[role];
-    var visible = expanded ? all : all.slice(0, 40);
-    var buttons = visible
-      .map(function (item) {
-        var model = str(item && item.model);
-        if (!model) return "";
-        var badges = [];
-        if (item.source === "remote") badges.push("远程");
-        else if (item.enable) badges.push("已启用");
-        else badges.push("未启用");
-        var modalities = Array.isArray(item.modalities) ? item.modalities : [];
-        if (modalities.indexOf("image") >= 0) badges.push("视觉");
-        return (
-          '<button class="btn btn-ghost btn-xs' +
-          (model === current ? " is-selected" : "") +
-          '"' +
-          (model === current
-            ? ' style="background:var(--primary-soft);color:var(--primary)"'
-            : "") +
-          ' type="button" data-action="pick-model" data-role-key="' +
-          esc(role) +
-          '" data-model="' +
-          esc(model) +
-          '" data-tip="' +
-          esc(model + " · " + badges.join(" / ")) +
-          '">' +
-          esc(model) +
-          "</button>"
-        );
-      })
-      .join("");
-    var footer = all.length
-      ? '<span class="hint">' +
-        (expanded ? "共 " + all.length : "显示前 " + visible.length + " / 共 " + all.length) +
-        " 个候选，点击填入</span>"
-      : '<span class="hint">没有匹配「' + esc(current) + "」的候选模型，可以直接手动输入。</span>";
-    var toggle =
-      all.length > 40
-        ? '<button class="btn btn-ghost btn-xs" type="button" data-action="expand-candidates" data-role-key="' +
-          esc(role) +
-          '">' +
-          (expanded ? "收起候选" : "展开全部 " + all.length + " 个") +
-          "</button>"
-        : "";
-    return buttons + footer + toggle;
   }
 
   function testResultHtml(role) {
@@ -672,28 +681,13 @@
     );
   }
 
-  function decisionThresholdHtml(role) {
-    var cfg = S.cfg[role] || {};
-    var threshold = clamp(num(cfg.threshold, 0.5), 0, 1);
-    return (
-      '<div class="field mt-12"><span class="field-label">回复阈值（概率）</span>' +
-      '<div class="slider-row">' +
-      '<input class="slider" type="range" min="0" max="1" step="0.05" data-decision-field="threshold" value="' +
-      threshold +
-      '" />' +
-      '<span class="slider-value" data-role="decision-threshold-value">' +
-      Math.round(threshold * 100) +
-      "%</span></div></div>"
-    );
-  }
-
   function decisionJudgeHtml(role) {
     var cfg = S.cfg[role] || {};
     if (str(cfg.inherit_from)) {
       return (
         inheritedPreviewHtml(role) +
         '<div class="card mt-12" style="background:var(--warning-soft,var(--surface-2));border:0"><div class="card-body tight">' +
-        '<div class="text-sm">判断模型需要独立指定模型名（继承来的聊天模型通常不是 Decisions 模型）。</div>' +
+        '<div class="text-sm">判断模型需要独立指定模型（继承来的聊天模型通常不是 Decisions 模型）；回复阈值统一在「设置 → 读空气与防抖」中配置。</div>' +
         '<button class="btn btn-outline btn-sm mt-8" type="button" data-action="make-decision-independent" data-role-key="' +
         esc(role) +
         '">' +
@@ -701,9 +695,6 @@
         "改为独立配置</button></div></div>"
       );
     }
-    var datalist = DECISION_MODEL_SUGGESTIONS.map(function (model) {
-      return '<option value="' + esc(model) + '"></option>';
-    }).join("");
     return (
       '<div class="field"><span class="field-label">提供商源（用于 API Key）</span>' +
       '<select class="select" data-model-role="' +
@@ -711,16 +702,14 @@
       '" data-model-field="source_id">' +
       sourceOptionsHtml(cfg.source_id, true) +
       "</select></div>" +
-      '<div class="field mt-12"><span class="field-label">判断模型名</span>' +
-      '<input class="input" type="text" list="decision-model-options" data-model-role="' +
+      '<div class="field mt-12"><span class="field-label">判断模型</span>' +
+      '<select class="select" data-model-role="' +
       esc(role) +
-      '" data-model-field="model" value="' +
-      esc(cfg.model) +
-      '" placeholder="~typesafe/jev-latest" />' +
-      '<datalist id="decision-model-options">' +
-      datalist +
-      "</datalist></div>" +
-      decisionThresholdHtml(role)
+      '" data-model-field="model">' +
+      modelOptionsHtml(cfg.source_id, cfg.model, "— 选择模型 —") +
+      "</select>" +
+      modelPickerHintHtml(cfg.source_id, cfg.model) +
+      '<div class="field-help">回复阈值统一在「设置 → 读空气与防抖 → 判断模型回复阈值」中配置。</div></div>'
     );
   }
 
@@ -885,24 +874,14 @@
             " 类型的提供商源：请先在 AstrBot WebUI → 服务提供商里添加。</div>"
           : "") +
         "</div>" +
-        '<div class="field mt-12"><span class="field-label">模型名</span>' +
-        '<div class="row"><input class="input grow" type="text" data-vector-role="' +
+        '<div class="field mt-12"><span class="field-label">模型</span>' +
+        '<select class="select" data-vector-role="' +
         esc(role) +
-        '" data-vector-field="model" value="' +
-        esc(cfg.model) +
-        '" placeholder="' +
-        (isEmbedding ? "例如：BAAI/bge-m3" : "例如：BAAI/bge-reranker-v2-m3") +
-        '" />' +
-        '<button class="btn btn-outline btn-sm" type="button" data-action="pull-models" data-role-key="' +
-        esc(role) +
-        '">' +
-        icon("refresh", 13) +
-        "拉取</button></div>" +
-        '<div class="row wrap mt-4" data-role="candidates-' +
-        esc(role) +
-        '">' +
-        candidatesHtml(role) +
-        "</div></div>"
+        '" data-vector-field="model">' +
+        modelOptionsHtml(cfg.source_id, cfg.model, "— 选择模型 —") +
+        "</select>" +
+        modelPickerHintHtml(cfg.source_id, cfg.model) +
+        "</div>"
       );
     }
     var options = '<option value="">— 选择 AstrBot ' + esc(roleName) + " —</option>";
@@ -1026,10 +1005,12 @@
         '<select class="select" data-tts-field="source_id">' +
         sourceOptionsHtml(tts.source_id, true, true) +
         "</select></div>" +
-        '<div class="field mt-12"><span class="field-label">TTS 模型名</span>' +
-        '<input class="input" type="text" data-tts-field="model" value="' +
-        esc(tts.model) +
-        '" placeholder="例如：tts-1 / cosyvoice-v1" /></div>' +
+        '<div class="field mt-12"><span class="field-label">TTS 模型</span>' +
+        '<select class="select" data-tts-field="model">' +
+        modelOptionsHtml(tts.source_id, tts.model, "— 选择模型 —") +
+        "</select>" +
+        modelPickerHintHtml(tts.source_id, tts.model) +
+        "</div>" +
         '<div class="field mt-12"><span class="field-label">音色 voice</span>' +
         '<input class="input" type="text" data-tts-field="voice" value="' +
         esc(tts.voice) +
@@ -1284,33 +1265,68 @@
   }
 
   /** 保存前完整性校验。 */
+  function validateModelPair(sourceId, model, savedEntry, emptyAllowed, sourceLabel) {
+    var sid = str(sourceId);
+    var name = str(model);
+    if (!sid && !name) {
+      return emptyAllowed ? "" : "请选择" + (sourceLabel || "提供商源") + "并选择模型";
+    }
+    if (!sid) return "请选择" + (sourceLabel || "提供商源");
+    if (!name) return "请选择模型";
+    var saved = savedEntry && typeof savedEntry === "object" ? savedEntry : {};
+    var unchanged = str(saved.source_id) === sid && str(saved.model) === name;
+    if (!isConfiguredModel(sid, name) && !unchanged) {
+      return "模型「" + name + "」未在 AstrBot 提供商源「" + sid + "」中配置，请重新选择";
+    }
+    return "";
+  }
+
   function validateRole(role) {
     if (!S.cfg) return "";
     if (CHAT_ROLES.indexOf(role) >= 0) {
       var cfg = S.cfg[role] || {};
       if (role === "decision" && str(cfg.mode) === "judge") {
-        if (!str(cfg.source_id)) return "请选择判断模型的提供商源";
-        if (!str(cfg.model)) return "请填写判断模型名称（如 ~typesafe/jev-latest）";
-        return "";
+        if (str(cfg.inherit_from)) return "";
+        return validateModelPair(
+          cfg.source_id,
+          cfg.model,
+          S.savedCfg && S.savedCfg.decision,
+          false,
+          "判断模型的提供商源"
+        );
       }
       if (str(cfg.inherit_from)) return "";
-      if (str(cfg.source_id) && !str(cfg.model)) return "请填写或选择模型名称";
-      if (str(cfg.model) && !str(cfg.source_id)) return "请选择提供商源";
-      return "";
+      return validateModelPair(
+        cfg.source_id,
+        cfg.model,
+        S.savedCfg && S.savedCfg[role],
+        true,
+        "提供商源"
+      );
     }
     if (VECTOR_ROLES.indexOf(role) >= 0) {
       var vector = vectorMeta(role);
       if (str(vector.mode) === "source") {
-        if (!str(vector.source_id)) return "请选择提供商源";
-        if (!str(vector.model)) return "请填写或选择模型名称";
+        return validateModelPair(
+          vector.source_id,
+          vector.model,
+          S.savedCfg && S.savedCfg[role],
+          false,
+          "提供商源"
+        );
       }
       return "";
     }
     if (role === "tts") {
       var tts = ttsMeta();
       if (str(tts.mode) === "source") {
-        if (!str(tts.source_id)) return "请选择 TTS 提供商源";
-        if (!str(tts.model)) return "请填写 TTS 模型名称";
+        return validateModelPair(
+          tts.source_id,
+          tts.model,
+          S.savedCfg && S.savedCfg.tts,
+          false,
+          "TTS 提供商源"
+        );
       }
       return "";
     }
@@ -1506,11 +1522,38 @@
     S.rerankProviders = Array.isArray(sourcesData.rerank_providers)
       ? sourcesData.rerank_providers
       : [];
+    S.sourceModels = {};
+    var sourceIds = S.sources
+      .map(function (source) {
+        return str(source && source.id);
+      })
+      .filter(function (id, index, list) {
+        return !!id && list.indexOf(id) === index;
+      });
+    if (sourceIds.length) {
+      var modelResults = await Promise.all(
+        sourceIds.map(function (sourceId) {
+          return app
+            .apiGet("models/list", { source_id: sourceId })
+            .then(function (data) {
+              return {
+                source_id: sourceId,
+                models: data && Array.isArray(data.models) ? data.models : []
+              };
+            })
+            .catch(function () {
+              return { source_id: sourceId, models: [] };
+            });
+        })
+      );
+      modelResults.forEach(function (item) {
+        S.sourceModels[str(item.source_id)] = item.models;
+      });
+    }
     S.soulId = configData.soul_id != null && configData.soul_id !== "" ? String(configData.soul_id) : sid;
     S.cfg = normalizeConfig(configData.model_config);
     S.savedCfg = clone(S.cfg);
     S.status = configData.status && typeof configData.status === "object" ? configData.status : {};
-    S.candidates = {};
     if (app.applyModelStatus) app.applyModelStatus(S.status);
   }
 
@@ -1529,29 +1572,8 @@
   }
 
   /* ------------------------------------------------------------------ *
-   * 拉取候选 / 测试 / 保存
+   * 测试 / 保存
    * ------------------------------------------------------------------ */
-  async function pullModels(role, buttonEl) {
-    var app = S.app;
-    if (!app || !S.cfg[role]) return;
-    var sourceId = str(S.cfg[role].source_id);
-    if (!sourceId) {
-      app.toast("请先选择提供商源", true);
-      return;
-    }
-    if (buttonEl) buttonEl.classList.add("is-loading");
-    try {
-      var data = await app.apiGet("models/list", { source_id: sourceId });
-      S.candidates[role] = data && Array.isArray(data.models) ? data.models : [];
-      var wrap = S.container ? S.container.querySelector('[data-role="candidates-' + role + '"]') : null;
-      if (wrap) wrap.innerHTML = candidatesHtml(role);
-      app.toast("已拉取 " + S.candidates[role].length + " 个候选模型");
-    } catch (err) {
-      app.toast("拉取模型列表失败：" + (err.message || err), true);
-    } finally {
-      if (buttonEl) buttonEl.classList.remove("is-loading");
-    }
-  }
 
   function renderTestResult(role, data) {
     if (!S.container) return;
@@ -1703,23 +1725,6 @@
       saveConfig();
     } else if (action === "test-role") {
       testRole(actionEl.getAttribute("data-role-key"), actionEl);
-    } else if (action === "pull-models") {
-      pullModels(actionEl.getAttribute("data-role-key"), actionEl);
-    } else if (action === "pick-model") {
-      var role = actionEl.getAttribute("data-role-key");
-      var model = actionEl.getAttribute("data-model");
-      if (!S.cfg[role]) return;
-      S.cfg[role].model = model;
-      var input = S.container
-        ? S.container.querySelector(
-            '[data-model-role="' + role + '"][data-model-field="model"]'
-          )
-        : null;
-      if (input) input.value = model;
-      var wrap = S.container ? S.container.querySelector('[data-role="candidates-' + role + '"]') : null;
-      if (wrap) wrap.innerHTML = candidatesHtml(role);
-      refreshInheritPreviews();
-      scheduleAutoSave();
     } else if (action === "set-vector-mode") {
       var vectorRole = actionEl.getAttribute("data-vector-role");
       var vectorMode = actionEl.getAttribute("data-mode") || "off";
@@ -1735,7 +1740,7 @@
       S.cfg.decision.mode = nextMode;
       if (nextMode === "judge" && str(S.cfg.decision.inherit_from)) {
         /* 判断模式必须显式指定判断模型，但绝不自动绑定 OpenRouter 或 Jev：
-           清空继承来的聊天模型，交给用户自己选源 / 填模型。 */
+           清空继承来的聊天模型，交给用户从 AstrBot 已配置模型中选择。 */
         S.cfg.decision.inherit = false;
         S.cfg.decision.inherit_from = "";
         S.cfg.decision.source_id = "";
@@ -1771,15 +1776,6 @@
       scheduleAutoSave();
     } else if (action === "apply-role") {
       commitRole(actionEl.getAttribute("data-role-key"));
-    } else if (action === "expand-candidates") {
-      var candRole = actionEl.getAttribute("data-role-key");
-      if (candRole) {
-        S.candidateExpanded[candRole] = !S.candidateExpanded[candRole];
-        var wrap = S.container
-          ? S.container.querySelector('[data-role="candidates-' + candRole + '"]')
-          : null;
-        if (wrap) wrap.innerHTML = candidatesHtml(candRole);
-      }
     }
   }
 
@@ -1795,12 +1791,6 @@
       type === "search" ||
       type === "url"
     );
-  }
-
-  function rerenderCandidates(role) {
-    if (!S.container) return;
-    var wrap = S.container.querySelector('[data-role="candidates-' + role + '"]');
-    if (wrap) wrap.innerHTML = candidatesHtml(role);
   }
 
   function handleFieldChange(event) {
@@ -1827,22 +1817,19 @@
     if (roleKey && modelField && S.cfg[roleKey]) {
       S.cfg[roleKey][modelField] = String(el.value == null ? "" : el.value);
       if (modelField === "source_id") {
-        /* 切换提供商源后清空旧候选，避免误选到别的源的模型 */
-        S.candidates[roleKey] = null;
-        rerenderCandidates(roleKey);
+        /* 切换提供商源后，若旧模型不在新源的 AstrBot 配置清单中则清空 */
+        if (
+          S.cfg[roleKey].model &&
+          !isConfiguredModel(S.cfg[roleKey].source_id, S.cfg[roleKey].model)
+        ) {
+          S.cfg[roleKey].model = "";
+        }
+        refreshRoleControls(roleKey);
         refreshInheritPreviews();
         scheduleAutoSave();
         return;
       }
       if (modelField === "model") {
-        rerenderCandidates(roleKey);
-        /* #7：文本输入不再边打字边保存，只有 change / blur / Enter / 应用才提交 */
-        if (textControl && !commit) {
-          S.pendingRoles[roleKey] = true;
-          S.saveStates[roleKey] = "pending";
-          refreshSaveBadges();
-          return;
-        }
         refreshInheritPreviews();
         scheduleAutoSave();
         return;
@@ -1856,33 +1843,19 @@
     if (vectorRole && vectorField && S.cfg[vectorRole]) {
       S.cfg[vectorRole][vectorField] = String(el.value == null ? "" : el.value);
       if (vectorField === "source_id") {
-        S.candidates[vectorRole] = null;
-        rerenderCandidates(vectorRole);
+        if (
+          S.cfg[vectorRole].model &&
+          !isConfiguredModel(S.cfg[vectorRole].source_id, S.cfg[vectorRole].model)
+        ) {
+          S.cfg[vectorRole].model = "";
+        }
+        refreshVectorDetail(vectorRole);
         scheduleAutoSave();
         return;
       }
       if (vectorField === "model") {
-        rerenderCandidates(vectorRole);
-        if (textControl && !commit) {
-          S.pendingRoles[vectorRole] = true;
-          S.saveStates[vectorRole] = "pending";
-          refreshSaveBadges();
-          return;
-        }
         scheduleAutoSave();
         return;
-      }
-      scheduleAutoSave();
-      return;
-    }
-    var decisionField = el.getAttribute("data-decision-field");
-    if (decisionField === "threshold" && S.cfg.decision) {
-      S.cfg.decision.threshold = clamp(el.value, 0, 1);
-      var thresholdEl = S.container
-        ? S.container.querySelector('[data-role="decision-threshold-value"]')
-        : null;
-      if (thresholdEl) {
-        thresholdEl.textContent = Math.round(S.cfg.decision.threshold * 100) + "%";
       }
       scheduleAutoSave();
       return;
@@ -1900,6 +1873,19 @@
           : null;
         if (valueEl) valueEl.textContent = Math.round(S.cfg.tts.probability * 100) + "%";
         if (commit) scheduleAutoSave();
+      } else if (ttsField === "source_id") {
+        S.cfg.tts.source_id = String(el.value == null ? "" : el.value);
+        if (
+          S.cfg.tts.model &&
+          !isConfiguredModel(S.cfg.tts.source_id, S.cfg.tts.model)
+        ) {
+          S.cfg.tts.model = "";
+        }
+        refreshTtsDetail();
+        scheduleAutoSave();
+      } else if (ttsField === "model") {
+        S.cfg.tts.model = String(el.value == null ? "" : el.value);
+        scheduleAutoSave();
       } else {
         S.cfg.tts[ttsField] = String(el.value == null ? "" : el.value);
         if (textControl && !commit) {
@@ -1957,12 +1943,11 @@
     S.cfg = null;
     S.savedCfg = null;
     S.status = {};
-    S.candidates = {};
+    S.sourceModels = {};
     S.busy = false;
     S.pendingRoles = {};
     S.saveStates = {};
     S.saveErrors = {};
-    S.candidateExpanded = {};
 
     container.innerHTML =
       '<div class="loading"><span class="spinner"></span><span>加载当前角色的模型配置…</span></div>';
@@ -1993,7 +1978,6 @@
     S.pendingRoles = {};
     S.saveStates = {};
     S.saveErrors = {};
-    S.candidateExpanded = {};
     if (S._keydownHandler) {
       document.removeEventListener("keydown", S._keydownHandler);
       S._keydownHandler = null;
@@ -2008,7 +1992,7 @@
     S.cfg = null;
     S.savedCfg = null;
     S.status = {};
-    S.candidates = {};
+    S.sourceModels = {};
     S.busy = false;
   }
 

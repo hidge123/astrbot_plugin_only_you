@@ -642,6 +642,7 @@
         ["reply_gate_enabled", "概率门闸", "bool", true],
         ["reply_gate_probability", "门闸通过概率", "int", 80, false, 0, 100, "%"],
         ["reply_gate_hourly_limit", "每小时判定上限", "int", 0, false, 0, 500, "条"],
+        ["decision_reply_threshold", "判断模型回复阈值", "float", 0.5, false, 0, 1],
         ["atmosphere_transcript_turns", "读空气上下文轮数", "int", 12, true, 5, 30, "轮"]
       ]
     },
@@ -789,6 +790,11 @@
     return group[key];
   }
 
+  function mockDecisionThreshold() {
+    var value = Number(mockSettingValue({ group: "atmosphere_config" }, "decision_reply_threshold"));
+    return isFinite(value) ? Math.max(0, Math.min(1, value)) : 0.5;
+  }
+
   function buildSettingsPayload() {
     return {
       version: 1,
@@ -900,7 +906,6 @@
               source_id: "",
               model: "",
               mode: "chat",
-              threshold: 0.5,
               endpoint: ""
             },
             vision: { inherit: true, inherit_from: "main", source_id: "", model: "" },
@@ -1168,7 +1173,6 @@
           source_id: "",
           model: "",
           mode: "chat",
-          threshold: 0.5,
           endpoint: ""
         },
         vision: { inherit: true, inherit_from: "main", source_id: "", model: "" },
@@ -1200,7 +1204,7 @@
           { model: "qwen-max", id: "ailiyun/qwen-max", enable: false, modalities: ["text", "image"], source: "config" }
         ],
         siliconflow: [
-          { model: "Qwen/Qwen2.5-72B-Instruct", id: "", enable: false, modalities: ["text"], source: "remote" }
+          { model: "Qwen/Qwen2.5-72B-Instruct", id: "siliconflow/Qwen2.5-72B-Instruct", enable: false, modalities: ["text"], source: "config" }
         ]
       }
     };
@@ -1961,7 +1965,7 @@
       };
       if (role === "decision") {
         item.decision_mode = entry.mode === "judge" ? "judge" : "chat";
-        item.threshold = entry.threshold == null ? 0.5 : entry.threshold;
+        item.threshold = mockDecisionThreshold();
         item.judge_ready = false;
       }
       if (!pair) {
@@ -2436,9 +2440,7 @@
       if (role === "decision") {
         var mode = String(roleRaw.mode == null ? "chat" : roleRaw.mode).trim().toLowerCase();
         if (["chat", "judge"].indexOf(mode) < 0) mode = "chat";
-        var threshold = Number(roleRaw.threshold);
         out.decision.mode = mode;
-        out.decision.threshold = isFinite(threshold) ? Math.max(0, Math.min(1, threshold)) : 0.5;
         out.decision.endpoint = String(roleRaw.endpoint == null ? "" : roleRaw.endpoint).trim();
       }
     });
@@ -4380,7 +4382,7 @@
             provider: "TypeSafe (Mock)",
             decision: "REPLY",
             confidence: 0.93,
-            threshold: testCfg.decision.threshold,
+            threshold: mockDecisionThreshold(),
             latency_ms: 180 + Math.round(Math.random() * 160)
           };
         }

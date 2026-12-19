@@ -99,25 +99,15 @@ class TestListSources(ProviderFactoryTestBase):
 
 
 class TestListModels(ProviderFactoryTestBase):
-    async def test_list_models_merges_config_and_remote_and_dedupes(self):
+    async def test_list_models_returns_configured_models_without_remote_probe(self):
         FakeChatProvider.class_get_models = ["deepseek-chat", "deepseek-reasoner"]
         factory = self.make_factory()
         models = await factory.list_models("deepseek")
-        by_source = {}
-        for item in models:
-            by_source.setdefault(item["source"], []).append(item["model"])
-        config_models = by_source.get("config", [])
-        remote_models = by_source.get("remote", [])
-        assert config_models == ["deepseek-chat"]
-        # remote (already-configured model is de-duplicated):
-        assert remote_models == ["deepseek-reasoner"]
-        sources_of = {item["model"]: item["source"] for item in models}
-        assert sources_of["deepseek-chat"] == "config"
-        # temp instance was created through the fake provider manager and terminated
-        assert self.pm.dynamic_import_calls == ["openai_chat_completion"]
-        assert len(FakeChatProvider.instances) == 1
-        assert FakeChatProvider.instances[0].terminated is True
-        assert FakeChatProvider.instances[0].initialized is True
+        assert [item["model"] for item in models] == ["deepseek-chat"]
+        assert all(item["source"] == "config" for item in models)
+        # list_models must never instantiate a provider / call the remote API
+        assert self.pm.dynamic_import_calls == []
+        assert FakeChatProvider.instances == []
 
     async def test_list_models_config_entry_fields(self):
         factory = self.make_factory()
@@ -207,6 +197,82 @@ class TestChatProviderReuseAndBuild(ProviderFactoryTestBase):
         assert factory.is_owned_instance(provider) is True
         # not appended to AstrBot's own provider list
         assert self.pm.provider_insts == []
+
+    async def test_built_instance_copies_astrbot_configured_model_params(self):
+        configured_entry = {
+            "id": "deepseek/deepseek-flash",
+            "enable": False,
+            "provider_source_id": "deepseek",
+            "model": "deepseek-flash",
+            "modalities": ["text", "image", "tool_use"],
+            "custom_extra_body": {
+                "temperature": 1.1,
+                "reasoning_effort": "low",
+                "max_tokens": 4096,
+            },
+            "max_context_tokens": 1048576,
+            "reasoning": True,
+        }
+        factory = self.make_factory(
+            providers=list(DEFAULT_FAKE_PROVIDERS) + [configured_entry]
+        )
+        provider = await factory.get_chat_provider("deepseek", "deepseek-flash")
+        assert provider is not None
+        config = provider.provider_config
+        assert config["id"] == "onlyyou::chat::deepseek::deepseek-flash"
+        assert config["provider_source_id"] == "deepseek"
+        assert config["model"] == "deepseek-flash"
+        assert config["modalities"] == ["text", "image", "tool_use"]
+        assert config["custom_extra_body"] == {
+            "temperature": 1.1,
+            "reasoning_effort": "low",
+            "max_tokens": 4096,
+        }
+        assert config["max_context_tokens"] == 1048576
+        assert config["reasoning"] is True
+        # source credentials still come from the provider source
+        assert config["key"] == "sk-deepseek-secret"
+
+    async def test_configured_params_prefer_enabled_entry_for_same_pair(self):
+        disabled_entry = {
+            "id": "deepseek/deepseek-chat",
+            "enable": False,
+            "provider_source_id": "deepseek",
+            "model": "deepseek-chat",
+            "custom_extra_body": {"temperature": 0.2},
+        }
+        enabled_entry = {
+            "id": "deepseek-alt/deepseek-chat",
+            "enable": True,
+            "provider_source_id": "deepseek",
+            "model": "deepseek-chat",
+            "custom_extra_body": {"temperature": 0.9},
+        }
+        factory = self.make_factory(providers=[disabled_entry, enabled_entry])
+        provider = await factory.get_chat_provider("deepseek", "deepseek-chat")
+        assert provider is not None
+        assert provider.provider_config["custom_extra_body"] == {"temperature": 0.9}
+
+    async def test_rebuilds_plugin_instance_when_astrbot_params_change(self):
+        provider_entry = {
+            "id": "deepseek/deepseek-flash",
+            "enable": False,
+            "provider_source_id": "deepseek",
+            "model": "deepseek-flash",
+            "custom_extra_body": {"temperature": 0.4},
+        }
+        factory = self.make_factory(
+            providers=list(DEFAULT_FAKE_PROVIDERS) + [provider_entry]
+        )
+        first = await factory.get_chat_provider("deepseek", "deepseek-flash")
+        assert first is not None
+        assert first.provider_config["custom_extra_body"] == {"temperature": 0.4}
+        self.pm.providers_config[-1]["custom_extra_body"] = {"temperature": 1.2}
+        rebuilt = await factory.get_chat_provider("deepseek", "deepseek-flash")
+        assert rebuilt is not None
+        assert rebuilt is not first
+        assert rebuilt.provider_config["custom_extra_body"] == {"temperature": 1.2}
+        assert first.terminated is True
 
     async def test_caches_built_instance_by_source_and_model(self):
         factory = self.make_factory()

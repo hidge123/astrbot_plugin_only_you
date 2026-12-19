@@ -4226,7 +4226,7 @@ class OnlyYouWebAPI:
             return err_response(f"获取提供商源列表失败: {e}")
 
     async def api_models_list(self) -> dict[str, Any]:
-        """List models available under one provider source (configured + remote)."""
+        """List models configured under one provider source in AstrBot."""
         try:
             await self.plugin._ensure_initialized()
             source_id = self._get_query_param("source_id")

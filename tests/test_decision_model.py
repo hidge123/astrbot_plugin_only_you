@@ -114,7 +114,7 @@ class TestRoleLayoutMigration(unittest.TestCase):
         # read-the-air starts from the old decision's effective model
         assert cfg["decision"]["inherit_from"] == "main"
         assert cfg["decision"]["mode"] == "chat"
-        assert cfg["decision"]["threshold"] == 0.5
+        assert "threshold" not in cfg["decision"]
         # old vision followed the old chat model, which differs from the base
         assert cfg["vision"]["inherit"] is False
         assert cfg["vision"]["model"] == "chat"
@@ -191,7 +191,9 @@ class TestRoleLayoutMigration(unittest.TestCase):
         assert cfg["main"]["model"] == "gen"
         assert cfg["decision"]["model"] == "typesafe/jev-1.14"
         assert cfg["decision"]["mode"] == "judge"
-        assert cfg["decision"]["threshold"] == 0.7
+        # legacy per-Soul threshold is migrated out of model_config; the
+        # threshold now lives in the Settings page config.
+        assert "threshold" not in cfg["decision"]
 
     def test_partial_new_layout_with_judge_fields_is_not_migrated(self):
         cfg = normalize_model_config(
@@ -216,13 +218,19 @@ class JudgeTestBase(DatabaseAsyncTestCase):
         )
         self.context = FakeContext(manager)
         self.factory = ProviderFactory(self.context)
+        self.plugin_config = {}
         self.hub = ModelHub(
             context=self.context,
-            plugin_config={},
+            plugin_config=self.plugin_config,
             db=self.db,
             provider_factory=self.factory,
         )
         await self.hub.load()
+
+    def set_threshold(self, value):
+        self.plugin_config.setdefault("atmosphere_config", {})[
+            "decision_reply_threshold"
+        ] = value
 
     async def save_judge_config(self, **decision_overrides):
         decision = {
@@ -231,7 +239,6 @@ class JudgeTestBase(DatabaseAsyncTestCase):
             "source_id": "openrouter",
             "model": "typesafe/jev-1.14",
             "mode": "judge",
-            "threshold": 0.5,
             "endpoint": "",
         }
         decision.update(decision_overrides)
@@ -302,7 +309,8 @@ class TestDecisionJudge(JudgeTestBase):
         assert set(question["criteria"]) == {"REPLY", "IGNORE"}
 
     async def test_threshold_blocks_low_probability_reply(self):
-        await self.save_judge_config(threshold=0.6)
+        self.set_threshold(0.6)
+        await self.save_judge_config()
         async def fake_post(url, headers, payload, timeout=45.0):
             return _judge_payload(reply_probability=0.55)
 
@@ -316,6 +324,16 @@ class TestDecisionJudge(JudgeTestBase):
         assert result["decision"] == "REPLY"
         assert result["threshold"] == 0.6
         assert self.hub.verdict_is_reply(result) is False
+
+    async def test_threshold_is_read_from_settings_not_model_config(self):
+        self.set_threshold(0.75)
+        saved = await self.save_judge_config(threshold=0.1)
+        assert "threshold" not in saved["decision"]
+        assert self.hub._decision_reply_threshold() == 0.75
+        self.set_threshold(3)
+        assert self.hub._decision_reply_threshold() == 1.0
+        self.plugin_config["atmosphere_config"]["decision_reply_threshold"] = "bogus"
+        assert self.hub._decision_reply_threshold() == 0.5
 
     async def test_judge_without_provider_source_is_unconfigured(self):
         await self.save_judge_config(source_id="", model="~typesafe/jev-latest")
@@ -357,7 +375,8 @@ class TestDecisionJudge(JudgeTestBase):
 
 class TestDecisionStatusAndTest(JudgeTestBase):
     async def test_status_reports_judge_readiness_without_leaking_key(self):
-        await self.save_judge_config(threshold=0.65)
+        self.set_threshold(0.65)
+        await self.save_judge_config()
         status = (await self.hub.get_status())["decision"]
         assert status["decision_mode"] == "judge"
         assert status["judge_ready"] is True

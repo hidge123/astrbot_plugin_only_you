@@ -90,7 +90,7 @@ class TestNormalizeInheritFrom(unittest.TestCase):
         assert DEFAULT_MODEL_CONFIG["dialogue"]["inherit_from"] == "main"
         assert DEFAULT_MODEL_CONFIG["decision"]["inherit_from"] == "main"
         assert DEFAULT_MODEL_CONFIG["decision"]["mode"] == "chat"
-        assert DEFAULT_MODEL_CONFIG["decision"]["threshold"] == 0.5
+        assert "threshold" not in DEFAULT_MODEL_CONFIG["decision"]
         assert DEFAULT_MODEL_CONFIG["vision"]["inherit_from"] == "main"
         cfg = normalize_model_config(None)
         assert cfg["main"]["inherit_from"] == ""

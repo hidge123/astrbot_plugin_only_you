@@ -516,7 +516,7 @@ class TestModelRoutes(WebApiTestBase):
         assert "sk-tts-secret" not in serialized
         assert any(item["id"] == "tts-disabled" for item in data["tts_providers"])
 
-    async def test_models_list_merges_config_and_remote(self):
+    async def test_models_list_only_returns_configured_models(self):
         FakeChatProvider.class_get_models = ["deepseek-chat", "deepseek-reasoner"]
         data = self.assert_ok(
             await self.call(
@@ -526,7 +526,8 @@ class TestModelRoutes(WebApiTestBase):
         assert data["source_id"] == "deepseek"
         by_model = {item["model"]: item for item in data["models"]}
         assert by_model["deepseek-chat"]["source"] == "config"
-        assert by_model["deepseek-reasoner"]["source"] == "remote"
+        assert "deepseek-reasoner" not in by_model
+        assert FakeChatProvider.instances == []
 
     async def test_models_list_requires_source_id(self):
         response = self.assert_error(

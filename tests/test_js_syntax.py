@@ -213,6 +213,36 @@ vm.runInContext(src, sandbox);
         assert "knownUmos" not in body
         assert "umoBindings" not in body
 
+    def test_models_page_uses_configured_models_and_moves_threshold_to_settings(self):
+        """模型页只能从 AstrBot 已配置模型中选择；决策阈值只在设置页配置。"""
+        with open(
+            os.path.join(CONSOLE_DIR, "page-models.js"), "r", encoding="utf-8"
+        ) as handle:
+            source = handle.read()
+        # 不再远程拉取候选 / 不再提供自由输入模型名
+        assert "DECISION_MODEL_SUGGESTIONS" not in source
+        assert 'data-action="pull-models"' not in source
+        assert 'data-action="pick-model"' not in source
+        assert "手动输入模型名" not in source
+        # 决策判断阈值不再出现在模型页
+        assert "data-decision-field" not in source
+        assert "decision-threshold-value" not in source
+        assert "回复阈值" not in source or "设置 → 读空气与防抖" in source
+        # 模型字段由按源加载的已配置模型下拉渲染
+        assert "models/list" in source
+        assert "sourceModels" in source
+        assert "isConfiguredModel" in source
+        assert 'data-model-field="model"' in source
+        assert "<select" in source
+        # 后端设置页含判断模型回复阈值字段（阈值唯一真源）
+        with open(
+            os.path.join(PROJECT_ROOT, "core", "config_manager.py"),
+            "r",
+            encoding="utf-8",
+        ) as handle:
+            config_source = handle.read()
+        assert "decision_reply_threshold" in config_source
+
     def test_memory_user_filter_is_scoped_to_current_soul(self):
         """记忆页的用户筛选必须按当前角色请求 users/list，不能拉全局用户。"""
         with open(

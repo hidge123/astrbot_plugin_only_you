@@ -70,7 +70,6 @@ DEFAULT_MODEL_CONFIG: Dict[str, dict] = {
         "model": "",
         # chat = 通用聊天模型（Prompt + JSON 判定）；judge = Decisions API
         "mode": "chat",
-        "threshold": 0.5,
         "endpoint": "",
     },
     "vision": {
@@ -257,8 +256,8 @@ def _v2_role_entry(
             "model": "",
         }
     if decision:
-        mode, threshold, endpoint = _normalize_decision_fields(decision_entry or {})
-        entry.update({"mode": mode, "threshold": threshold, "endpoint": endpoint})
+        mode, endpoint = _normalize_decision_fields(decision_entry or {})
+        entry.update({"mode": mode, "endpoint": endpoint})
     return entry
 
 
@@ -378,21 +377,19 @@ def _normalize_inherit_from(role: str, role_raw: dict) -> str:
 
 
 def _normalize_decision_fields(role_raw: dict) -> tuple:
-    """Normalize ``mode`` / ``threshold`` / ``endpoint`` of the decision role."""
+    """Normalize ``mode`` / ``endpoint`` of the decision role.
+
+    The REPLY probability threshold is a runtime parameter managed by the
+    Pages「设置 → 读空气与防抖」configuration (``decision_reply_threshold``), not
+    part of the per-Soul model selection.
+    """
     mode = _clean(role_raw.get("mode")).lower() or "chat"
     if mode not in DECISION_MODES:
         mode = "chat"
-    try:
-        threshold = float(role_raw.get("threshold", DEFAULT_DECISION_THRESHOLD))
-    except (TypeError, ValueError):
-        threshold = DEFAULT_DECISION_THRESHOLD
-    if threshold != threshold:  # NaN
-        threshold = DEFAULT_DECISION_THRESHOLD
-    threshold = max(0.0, min(1.0, threshold))
     endpoint = _clean(role_raw.get("endpoint"))
     if endpoint and not re.match(r"^https?://", endpoint, flags=re.IGNORECASE):
         endpoint = ""
-    return mode, round(threshold, 4), endpoint
+    return mode, endpoint
 
 
 def normalize_model_config(raw: Any) -> Dict[str, dict]:
@@ -431,9 +428,8 @@ def normalize_model_config(raw: Any) -> Dict[str, dict]:
             "model": model,
         }
         if role == "decision":
-            mode, threshold, endpoint = _normalize_decision_fields(role_raw)
+            mode, endpoint = _normalize_decision_fields(role_raw)
             entry["mode"] = mode
-            entry["threshold"] = threshold
             entry["endpoint"] = endpoint
         normalized[role] = entry
 
@@ -875,7 +871,6 @@ class ModelHub:
                 "source_id": "",
                 "model": "",
                 "mode": "chat",
-                "threshold": DEFAULT_DECISION_THRESHOLD,
                 "endpoint": "",
             }
             vision_pair = await self._resolve_legacy_provider_id(
@@ -1588,6 +1583,23 @@ class ModelHub:
     # ------------------------------------------------------------------
     # Decision role (read-the-air) — chat JSON / judge-style Decisions API
     # ------------------------------------------------------------------
+    def _decision_reply_threshold(self) -> float:
+        """Return the global judge REPLY threshold from the settings config."""
+        raw: Any = DEFAULT_DECISION_THRESHOLD
+        try:
+            group = self.plugin_config.get("atmosphere_config")
+            if isinstance(group, dict) and "decision_reply_threshold" in group:
+                raw = group.get("decision_reply_threshold")
+        except Exception:
+            raw = DEFAULT_DECISION_THRESHOLD
+        try:
+            threshold = float(raw)
+        except (TypeError, ValueError):
+            threshold = DEFAULT_DECISION_THRESHOLD
+        if threshold != threshold:  # NaN
+            threshold = DEFAULT_DECISION_THRESHOLD
+        return max(0.0, min(1.0, threshold))
+
     @staticmethod
     def verdict_is_reply(result: Optional[dict]) -> bool:
         """Apply the configured threshold to a normalized judge result."""
@@ -1627,7 +1639,8 @@ class ModelHub:
             sid = await self._resolve_soul_id(soul_id, umo=umo)
             cfg = await self._active_config(sid or soul_id)
             entry = cfg.get("decision") or {}
-            mode, threshold, _endpoint = _normalize_decision_fields(entry)
+            mode, _endpoint = _normalize_decision_fields(entry)
+            threshold = self._decision_reply_threshold()
             if mode == "judge":
                 pair = self._resolve_chat_role("decision", cfg=cfg)
                 if pair is None:
@@ -1955,9 +1968,9 @@ class ModelHub:
         }
         if role == "decision":
             entry = active.get("decision") or {}
-            decision_mode, threshold, _endpoint = _normalize_decision_fields(entry)
+            decision_mode, _endpoint = _normalize_decision_fields(entry)
             status["decision_mode"] = decision_mode
-            status["threshold"] = threshold
+            status["threshold"] = self._decision_reply_threshold()
             status["judge_ready"] = False
             status["key_source"] = ""
             status["endpoint"] = ""
