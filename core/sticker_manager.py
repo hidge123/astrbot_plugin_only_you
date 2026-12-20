@@ -14,6 +14,11 @@
 5. **AI 辅助识图**：调用角色的 ``vision`` 模型返回 ``{emotion, meaning, tags}``；
    GIF / 动态 WebP 先抽首帧转 PNG Data URL，保证主流视觉模型都能读取。
 
+.. deprecated::
+   内置「发送」链路已废弃并默认关闭（``stickers_config.sticker_send_enabled=false``）；
+   推荐改用 AstrBot 插件市场的表情包管理器（``astrbot_plugin_meme_manager``）。
+   上表 2~4 的发送能力只在总开关开启时生效；图库存储 / CRUD / AI 识图仍可用。
+
 设计约束
 --------
 * 所有公开方法都是**防御式**的：文件 / 模型 / Embedding 任一环节失败都只降级，
@@ -326,6 +331,17 @@ class StickerManager:
 
     def _cfg_bool(self, key: str, default: bool) -> bool:
         return _as_bool(self.cfg.get(key, default), default)
+
+    @property
+    def builtin_send_enabled(self) -> bool:
+        """Master switch for the deprecated built-in sticker sending paths.
+
+        Defaults to ``False``.  Library management (upload / tag / edit / delete)
+        is independent and stays available; when this switch is off, however,
+        no prompt block, tool, decoration image, post-match send or test send
+        is produced by OnlyYou.
+        """
+        return self._cfg_bool("sticker_send_enabled", False)
 
     @property
     def trigger_mode(self) -> str:
@@ -860,6 +876,8 @@ class StickerManager:
         """
         if soul is None or not self.is_enabled(soul):
             return ""
+        if not self.builtin_send_enabled:
+            return ""
         mode = self.trigger_mode
         if mode == "post_match":
             # `post_match` explicitly trades the prompt block for a post-reply
@@ -1081,6 +1099,8 @@ class StickerManager:
         """Return ``""`` when a sticker may be sent, else a short skip reason."""
         if soul is None or not self.is_enabled(soul):
             return "disabled"
+        if not self.builtin_send_enabled:
+            return "send_disabled"
         if self._is_busy(action_type) and not self.allow_in_busy:
             return "busy"
         key = self._session_key(str(getattr(soul, "soul_id", "") or ""), umo)
@@ -1110,6 +1130,8 @@ class StickerManager:
         """
         if soul is None or not self.is_enabled(soul):
             return "disabled"
+        if not self.builtin_send_enabled:
+            return "send_disabled"
         if self.trigger_mode != "tool_call":
             return "mode"
         if self._is_busy(action_type) and not self.allow_in_busy:
@@ -1332,6 +1354,9 @@ class StickerManager:
         }
         if not labels:
             return result
+        if not self.builtin_send_enabled:
+            result["skipped"] = "send_disabled"
+            return result
         if self.trigger_mode != "inline_tag":
             result["skipped"] = "post_match_mode"
             return result
@@ -1361,6 +1386,8 @@ class StickerManager:
         rng: Optional[random.Random] = None,
     ) -> Optional[dict[str, Any]]:
         """Pick a sticker for an already-generated reply (``post_match`` mode)."""
+        if not self.builtin_send_enabled:
+            return None
         if self.trigger_mode != "post_match":
             return None
         text = str(reply_text or "").strip()
@@ -1617,6 +1644,11 @@ class StickerManager:
         self, platform_bridge: Any, soul_id: Any, sticker_id: Any, umo: str
     ) -> dict[str, Any]:
         """Send one sticker to ``umo`` for platform connectivity verification."""
+        if not self.builtin_send_enabled:
+            return {
+                "ok": False,
+                "message": "内置表情包发送已废弃并关闭；请在「设置 → 表情包（已废弃）」打开总开关，或改用「表情包管理器」",
+            }
         row = await self.get_sticker(soul_id, sticker_id)
         if row is None:
             return {"ok": False, "message": "未找到该表情包"}

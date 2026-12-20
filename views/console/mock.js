@@ -730,13 +730,15 @@
     },
     {
       id: "stickers",
-      title: "表情包",
+      title: "表情包（已废弃）",
       icon: "sticker",
-      description: "角色表情包的触发方式、发送概率、冷却与提示词注入预算（图库按角色在表情包页管理）。",
+      description: "已废弃：内置表情包发送默认关闭，推荐改用 AstrBot 插件市场的「表情包管理器」。",
       group: "stickers_config",
+      deprecated: true,
       fields: [
+        ["sticker_send_enabled", "启用内置发送（已废弃）", "bool", false],
         ["sticker_trigger_mode", "触发模式", "select", "tool_call", false, null, null, "", [
-          { value: "tool_call", label: "Agent 工具调用（推荐，兼容流式）" },
+          { value: "tool_call", label: "Agent 工具调用（兼容流式）" },
           { value: "post_match", label: "后置自动匹配（适合无工具调用的小模型）" },
           { value: "inline_tag", label: "主模型内联标签（旧版兼容）" }
         ]],
@@ -806,6 +808,7 @@
           icon: section.icon,
           description: section.description,
           group: section.group,
+          deprecated: !!section.deprecated,
           fields: section.fields.map(function (field) {
             var item = {
               key: field[0],
@@ -3959,6 +3962,8 @@
     return {
       soul_id: soul ? soul.soul_id : "",
       stickers_enabled: state.enabled !== false,
+      builtin_send_enabled: false,
+      deprecated: true,
       stickers: clone(state.stickers || []),
       stats: stickerStatsOf(state),
       known_umos: knownUmos(),

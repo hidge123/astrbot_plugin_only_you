@@ -110,6 +110,7 @@ class StickerTestBase(DatabaseAsyncTestCase):
         await super().asyncSetUp()
         self.config = make_plugin_config(
             stickers_config={
+                "sticker_send_enabled": True,
                 "sticker_trigger_mode": "inline_tag",
                 "sticker_send_probability": 100,
                 "sticker_cooldown_seconds": 0,
@@ -399,6 +400,72 @@ class TestStickerGates(StickerTestBase):
         )
         assert outcome["sticker"] is not None
         assert outcome["sticker"]["id"] == row["id"]
+
+
+# =============================================================================
+# 4b. Deprecated built-in send master switch (default off)
+# =============================================================================
+class TestStickerBuiltinSendSwitch(StickerTestBase):
+    async def test_master_switch_defaults_off_and_section_deprecated(self):
+        from OnlyYou.core.config_manager import SECTION_MAP
+
+        section = SECTION_MAP["stickers"]
+        assert section.deprecated is True
+        fields = section.field_map()
+        assert fields["sticker_send_enabled"].type == "bool"
+        assert fields["sticker_send_enabled"].default is False
+        empty_manager = StickerManager(
+            db=self.db,
+            model_hub=self.hub,
+            plugin_config=make_plugin_config(),
+            data_dir=self.tmpdir,
+        )
+        assert empty_manager.builtin_send_enabled is False
+
+    async def test_off_blocks_every_send_path_but_keeps_library_management(self):
+        self.config["stickers_config"]["sticker_send_enabled"] = False
+        row = await self.create(emotion="开心", meaning="开怀大笑")
+        soul = _stub_soul("soul_a")
+        assert await self.manager.build_prompt_block(soul, umo="umo") == ""
+        assert self.manager.gate_reason(soul, "umo") == "send_disabled"
+        assert self.manager.tool_gate_reason(soul, "umo") == "send_disabled"
+
+        outcome = await self.manager.handle_reply_text(
+            soul, "umo", "好家伙[表情:开心]"
+        )
+        assert outcome["text"] == "好家伙"
+        assert outcome["sticker"] is None
+        assert outcome["skipped"] == "send_disabled"
+
+        self.config["stickers_config"]["sticker_trigger_mode"] = "post_match"
+        assert await self.manager.post_match(soul, "umo", "好家伙") is None
+        self.config["stickers_config"]["sticker_trigger_mode"] = "tool_call"
+        outcome = await self.manager.select_sticker_for_tool(soul, "umo", "开心")
+        assert outcome["sticker"] is None
+        assert outcome["skipped"] == "send_disabled"
+
+        failed = await self.manager.test_send(
+            SimpleNamespace(send_image_message=lambda *a, **k: True),
+            "soul_a",
+            row["id"],
+            "umo",
+        )
+        assert failed["ok"] is False
+        assert "已废弃" in failed["message"]
+        # The library / metadata / statistics keep working independent of sending.
+        listed = await self.manager.list_for_ui("soul_a")
+        assert listed and listed[0]["emotion"] == "开心"
+        stats = await self.manager.stats("soul_a")
+        assert stats["total"] == 1 and stats["use_count"] == 0
+
+    async def test_explicitly_enabling_restores_legacy_send_paths(self):
+        self.config["stickers_config"]["sticker_send_enabled"] = True
+        await self.create(emotion="开心")
+        soul = _stub_soul("soul_a")
+        assert await self.manager.build_prompt_block(soul, umo="umo")
+        assert self.manager.gate_reason(soul, "umo") == ""
+        outcome = await self.manager.handle_reply_text(soul, "umo", "[表情:开心]")
+        assert outcome["sticker"] is not None
 
 
 # =============================================================================
@@ -721,6 +788,18 @@ class TestStickerStreamingMode(unittest.IsolatedAsyncioTestCase):
         # Streaming turns return before any catalogue query / injection.
         assert manager.prompt_calls == 0
 
+    async def test_prompt_catalogue_skipped_when_builtin_send_disabled(self):
+        manager = _StubStickerManager(rows=[{"id": 1}], block="[🎨 可用表情包]")
+        manager.builtin_send_enabled = False
+        main_module, fake = self._fake(manager, streaming=False)
+        event = _StreamEvent()
+        req = SimpleNamespace(prompt="hi", system_prompt="SYS")
+        await main_module.OnlyYouPlugin._inject_sticker_prompt(
+            fake, event, req, _stub_soul("soul_a"), "umo"
+        )
+        assert req.system_prompt == "SYS"
+        assert manager.prompt_calls == 0
+
     async def test_prompt_catalogue_injected_when_turn_is_not_streaming(self):
         manager = _StubStickerManager(rows=[{"id": 1}], block="[🎨 可用表情包]")
         main_module, fake = self._fake(manager, streaming=True)
@@ -767,7 +846,13 @@ class TestStickerConfigSchema(unittest.TestCase):
 class StickerApiTest(DatabaseAsyncTestCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
-        self.plugin, self.api = await build_fake_plugin(self.db, self.tmpdir)
+        self.plugin, self.api = await build_fake_plugin(
+            self.db,
+            self.tmpdir,
+            config=make_plugin_config(
+                stickers_config={"sticker_send_enabled": True}
+            ),
+        )
         self.soul = await self.plugin.soul_manager.resolve_soul(
             umo="", allow_llm_seed=False
         )
@@ -806,6 +891,8 @@ class StickerApiTest(DatabaseAsyncTestCase):
         assert data["stickers"] == []
         assert data["stats"]["total"] == 0
         assert data["stickers_enabled"] is True
+        assert data["builtin_send_enabled"] is True
+        assert data["deprecated"] is True
         assert data["max_file_mb"] == 5
         assert data["trigger_mode"] == "tool_call"
         assert "known_umos" in data
@@ -980,6 +1067,46 @@ class StickerApiTest(DatabaseAsyncTestCase):
         assert data["umo"] == "aiocqhttp:FriendMessage:1"
         assert calls and calls[0][2] is True
         assert calls[0][1].endswith(".png")
+
+    async def test_master_switch_off_blocks_test_send(self):
+        uploaded = self.assert_ok(
+            await self.call(
+                "POST",
+                self.api.api_stickers_list_and_manage,
+                body={
+                    "action": "upload",
+                    "soul_id": self.soul.soul_id,
+                    "data_url": PNG_DATA_URL,
+                    "emotion": "开心",
+                },
+            )
+        )
+        sticker_id = uploaded["created"][0]["id"]
+        await self.plugin.config_manager.save(
+            {"stickers": {"sticker_send_enabled": False}}
+        )
+        self.plugin.sticker_manager.plugin_config = self.plugin.config
+        payload = self.assert_ok(
+            await self.call(
+                "GET",
+                self.api.api_stickers_list_and_manage,
+                query={"soul_id": self.soul.soul_id},
+            )
+        )
+        assert payload["builtin_send_enabled"] is False
+        response = self.assert_error(
+            await self.call(
+                "POST",
+                self.api.api_stickers_list_and_manage,
+                body={
+                    "action": "test_send",
+                    "soul_id": self.soul.soul_id,
+                    "sticker_id": sticker_id,
+                    "umo": "webchat:FriendMessage:1",
+                },
+            )
+        )
+        assert "已废弃" in response["message"]
 
     async def test_unknown_action_and_missing_umo(self):
         self.assert_error(

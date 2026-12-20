@@ -3678,6 +3678,8 @@ class OnlyYouWebAPI:
         return {
             "soul_id": str(getattr(soul, "soul_id", "") or ""),
             "stickers_enabled": manager.is_enabled(soul),
+            "builtin_send_enabled": manager.builtin_send_enabled,
+            "deprecated": True,
             "stickers": items,
             "stats": stats,
             "known_umos": self._collect_known_umos(bindings),

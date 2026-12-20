@@ -518,6 +518,15 @@ docker start astrbot
 - **验证**：离线全量 unittest（含 `test_v216_*` 新增场景边界 / 画像用例）与 JS 语法检查；真机升级后确认 `plugin_settings["memory_visibility_migrated_v1"] == true`、`PRAGMA table_info(portraits)` 存在。
 - **回滚**：代码可回退（旧版忽略新增列 / 表 / 配置）；由于旧版不读 `visibility`，记忆召回会重新混用全部旧记忆。回滚前备份 `only_you.db`、`souls/` 与 `plugin_settings`。
 
+### 11.16 内置表情包发送废弃（默认关闭）
+
+- **变更**：`stickers_config` 新增总开关 `sticker_send_enabled`，默认 **`false`**；`stickers` 分组标题 / 设置页 / 「表情包」页均标记「已废弃」。推荐改用 AstrBot 插件市场的「表情包管理器」（`astrbot_plugin_meme_manager`），它独立管理图包、提示词与发送，适合承担表情包发送。
+- **关闭时行为**：不注入表情清单（inline / post_match / tool_call 全部）、不暴露且不执行 `onlyyou_send_sticker` 工具、不做内联 / 后置配图、`test_send` 被拒绝；图库上传 / 编辑 / 启停 / AI 标注、数据库与原图都保留。
+- **开启方式**：在「设置 → 表情包（已废弃）」或 `stickers_config.sticker_send_enabled` 显式设为 `true` 可恢复旧版发送；角色级 `settings.stickers_enabled` 仍可作为二级开关。升级不会改数据库结构。
+- **共存与兼容**：与表情包管理器（meme_manager）同装时建议保持本总开关关闭（默认），由其负责发送。OnlyYou 的 `onlyyou_*` 工具裁剪不会移除对方添加的 `send_meme` 等工具；Persona 接管在 `\n<!--` 前停止，不会吞掉 meme_manager 用 HTML 注释包裹的提示词。meme_manager 的「按人格选包」使用 AstrBot 原生 Persona，不等于 OnlyYou 角色卡；按 OnlyYou 角色区分图包请用其会话绑定或默认规则。
+- **注意**：若同时开启旧版 `inline_tag` 与 meme_manager 的「移除无效备用标记」，对方可能误撕 `[表情:x]` 标记，请避免该组合（默认总开关关闭即无影响）。
+- **验证**：离线全量 unittest（新增总开关 / 工具裁剪 / Persona 边界回归）与真机开关切换验证。
+
 ---
 
 ## 12. FAQ

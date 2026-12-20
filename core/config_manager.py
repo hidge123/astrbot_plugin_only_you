@@ -131,6 +131,8 @@ class ConfigSection:
     description: str
     storage_group: str
     fields: tuple[ConfigField, ...] = ()
+    #: 整组能力已废弃：设置页展示废弃提示；新总开关默认关闭。
+    deprecated: bool = False
 
     def field_map(self) -> dict[str, ConfigField]:
         return {item.key: item for item in self.fields}
@@ -486,15 +488,18 @@ def build_sections() -> tuple[ConfigSection, ...]:
 
     stickers = ConfigSection(
         id="stickers",
-        title="表情包",
+        title="表情包（已废弃）",
         icon="sticker",
-        description="角色表情包的触发方式、发送概率、冷却与提示词注入预算（图库按角色在表情包页管理）。",
+        description="已废弃：内置表情包发送默认关闭，推荐改用 AstrBot 插件市场的「表情包管理器」（astrbot_plugin_meme_manager）。下方是旧版发送的兜底设置，仅总开关开启时生效；图库上传 / 整理 / AI 标注仍可用。",
         storage_group="stickers_config",
+        deprecated=True,
         fields=(
+            _f("sticker_send_enabled", "启用内置发送（已废弃）", "bool", False,
+               "已废弃总开关，默认关闭。关闭时不会注入表情清单、不暴露 onlyyou_send_sticker 工具、不做内联 / 后置配图，也不能测试发送；图库上传、整理与 AI 标注仍可用。仅当仍想沿用旧版发送时才显式开启。"),
             _f("sticker_trigger_mode", "触发模式", "select", "tool_call",
-               "Agent 工具调用：模型按需调用 onlyyou_send_sticker 发图，兼容流式输出且不会泄露标签；后置自动匹配：回复发出后再按语义补一张图；主模型内联标签：回复末尾附带 [表情:标签]（流式回合会自动停用）。",
+               "已废弃，仅总开关开启时生效。Agent 工具调用：模型按需调用 onlyyou_send_sticker 发图，兼容流式输出且不会泄露标签；后置自动匹配：回复发出后再按语义补一张图；主模型内联标签：回复末尾附带 [表情:标签]（流式回合会自动停用）。",
                options=(
-                   {"value": "tool_call", "label": "Agent 工具调用（推荐，兼容流式）"},
+                   {"value": "tool_call", "label": "Agent 工具调用（兼容流式）"},
                    {"value": "post_match", "label": "后置自动匹配（适合无工具调用的小模型）"},
                    {"value": "inline_tag", "label": "主模型内联标签（旧版兼容）"},
                )),
@@ -517,13 +522,13 @@ def build_sections() -> tuple[ConfigSection, ...]:
         id="agent_tools",
         title="Agent 工具",
         icon="wrench",
-        description="让模型自主调用 OnlyYou 工具（发表情包 / 检索记忆 / 记下信息 / 查日程 / 发空间说说），并按角色与状态动态显隐。",
+        description="让模型自主调用 OnlyYou 工具（旧版表情包 / 检索记忆 / 记下信息 / 查日程 / 发空间说说），并按角色与状态动态显隐。",
         storage_group="agent_tools_config",
         fields=(
             _f("agent_tools_enabled", "启用 Agent 工具集", "bool", True,
                "总开关，关闭后所有 OnlyYou 工具都不会暴露给模型。"),
-            _f("tool_send_sticker_enabled", "发送表情包", "bool", True,
-               "允许模型调用「发送表情包」工具（仅在表情包触发模式为 Agent 工具调用时生效）。"),
+            _f("tool_send_sticker_enabled", "发送表情包（已废弃）", "bool", True,
+               "已废弃：仅在「表情包（已废弃）」总开关开启且触发模式为 Agent 工具调用时生效；推荐改用表情包管理器。"),
             _f("tool_recall_memory_enabled", "深度检索记忆", "bool", True,
                "允许模型主动检索与当前话题相关的长期记忆（单轮最多 2 次）。"),
             _f("tool_save_memory_enabled", "当场记下记忆", "bool", True,
@@ -1069,6 +1074,7 @@ class PluginConfigManager:
                     "title": section.title,
                     "icon": section.icon,
                     "description": section.description,
+                    "deprecated": bool(section.deprecated),
                     "group": section.storage_group,
                     "fields": fields,
                 }

@@ -7249,3 +7249,62 @@ html.dark .confirm-root .overlay-backdrop {
     grid-template-columns: 1fr;
   }
 }
+
+/* 已废弃的内置表情包发送（总开关默认关闭） */
+.tag-warn {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  color: var(--warning);
+}
+
+.deprecated-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warning) 8%, var(--surface));
+  line-height: 1.55;
+  font-size: 13px;
+}
+
+.deprecated-banner > .oy-icon {
+  flex: 0 0 auto;
+  margin-top: 3px;
+  color: var(--warning);
+}
+
+.deprecated-banner-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.deprecated-banner-title {
+  font-weight: 600;
+}
+
+.deprecated-banner-desc {
+  margin-top: 2px;
+  color: var(--text-2);
+}
+
+.deprecated-banner-action {
+  flex: 0 0 auto;
+}
+
+.deprecated-inline-hint {
+  margin-top: 8px;
+  color: var(--warning);
+}
+
+@media (max-width: 720px) {
+  .deprecated-banner {
+    flex-wrap: wrap;
+  }
+
+  .deprecated-banner-action {
+    margin-left: 26px;
+  }
+}

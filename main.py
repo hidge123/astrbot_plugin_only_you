@@ -5077,6 +5077,10 @@ class OnlyYouPlugin(Star):
         manager = self._sticker_manager()
         if manager is None:
             return
+        # 已废弃的内置发送总开关：默认关闭。关闭时不注入任何表情清单
+        # （inline / post_match / tool_call 全部静默），图库管理不受影响。
+        if not getattr(manager, "builtin_send_enabled", True):
+            return
         if manager.trigger_mode == "tool_call":
             return
         if self._turn_streaming_enabled(event, umo):
@@ -5212,6 +5216,8 @@ class OnlyYouPlugin(Star):
         """``post_match`` mode: send a matching sticker after the text reply."""
         manager = self._sticker_manager()
         if manager is None or manager.trigger_mode != "post_match":
+            return
+        if not getattr(manager, "builtin_send_enabled", True):
             return
         try:
             sticker = await manager.post_match(

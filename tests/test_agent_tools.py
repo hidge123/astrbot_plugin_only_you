@@ -128,6 +128,7 @@ class AgentToolTestBase(DatabaseAsyncTestCase):
         self.mods = load_plugin_modules()
         self.config = make_plugin_config(
             stickers_config={
+                "sticker_send_enabled": True,
                 "sticker_trigger_mode": "tool_call",
                 "sticker_send_probability": 100,
                 "sticker_cooldown_seconds": 0,
@@ -315,6 +316,45 @@ class TestPrepareRequestTools(AgentToolTestBase):
         assert "onlyyou_recall_memory" not in remaining
         assert "onlyyou_save_memory" not in remaining
 
+    async def test_builtin_send_switch_hides_sticker_tool_only(self):
+        await self.create_sticker()
+        await self.plugin.config_manager.save(
+            {"stickers": {"sticker_send_enabled": False}}
+        )
+        self.plugin.sticker_manager.plugin_config = self.plugin.config
+        event = _Event()
+        result, req, _user = await self.prepare(
+            event, _slot(self.mods.state_machine.ActionType.IDLE_ROAM)
+        )
+        assert result["available"]["onlyyou_send_sticker"] is False
+        assert result["sticker_block"] is False
+        remaining = [tool.name for tool in req.func_tool.tools]
+        assert "onlyyou_send_sticker" not in remaining
+        assert "onlyyou_send_sticker" not in req.system_prompt
+        assert "onlyyou_recall_memory" in remaining
+        assert "onlyyou_get_schedule" in remaining
+
+    async def test_external_meme_manager_tools_survive_pruning(self):
+        await self.create_sticker()
+        await self.plugin.config_manager.save(
+            {"stickers": {"sticker_send_enabled": False}}
+        )
+        self.plugin.sticker_manager.plugin_config = self.plugin.config
+        event = _Event()
+        external = ["send_meme", "search_memes", "preview_memes"]
+        req = _Req(
+            _ToolSet(list(self.mods.agent_tools.AGENT_TOOL_NAMES) + external)
+        )
+        result, req, _user = await self.prepare(
+            event,
+            _slot(self.mods.state_machine.ActionType.IDLE_ROAM),
+            req=req,
+        )
+        remaining = [tool.name for tool in req.func_tool.tools]
+        assert "onlyyou_send_sticker" not in remaining
+        for name in external:
+            assert name in remaining, name
+
     async def test_inline_sticker_mode_hides_sticker_tool(self):
         await self.create_sticker()
         await self.plugin.config_manager.save(
@@ -404,6 +444,21 @@ class TestSendStickerTool(AgentToolTestBase):
         second = await self.toolkit.send_sticker(event, "开心")
         assert "不要再发" in second
         assert len(self.bridge.sent) == 1
+
+    async def test_builtin_send_switch_off_rejects_tool_call(self):
+        await self.create_sticker()
+        await self.plugin.config_manager.save(
+            {"stickers": {"sticker_send_enabled": False}}
+        )
+        self.plugin.sticker_manager.plugin_config = self.plugin.config
+        event = _Event()
+        event.set_extra("enable_streaming", True)
+        await self.prepare(
+            event, _slot(self.mods.state_machine.ActionType.IDLE_ROAM)
+        )
+        text = await self.toolkit.send_sticker(event, "开心")
+        assert "不可用" in text
+        assert self.bridge.sent == []
 
     async def test_no_match_does_not_raise(self):
         await self.create_sticker(emotion="开心", meaning="开心")

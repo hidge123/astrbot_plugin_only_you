@@ -54,6 +54,7 @@
     busy: false,
     /* payload */
     enabled: true,
+    builtinSendEnabled: false,
     stickers: [],
     stats: {},
     knownUmos: [],
@@ -139,6 +140,9 @@
     if (data.stats) S.stats = data.stats;
     if (data.known_umos) S.knownUmos = data.known_umos;
     if (data.stickers_enabled !== undefined) S.enabled = data.stickers_enabled !== false;
+    if (data.builtin_send_enabled !== undefined) {
+      S.builtinSendEnabled = !!data.builtin_send_enabled;
+    }
     if (data.max_file_mb !== undefined) S.maxFileMb = num(data.max_file_mb, 5);
     if (data.trigger_mode) S.triggerMode = String(data.trigger_mode);
     if (data.send_probability !== undefined) {
@@ -213,12 +217,32 @@
     return (
       '<div class="page-head"><h1 class="page-title">' +
       icon("sticker", 18) +
-      "表情包</h1>" +
+      "表情包" +
+      '<span class="tag tag-warn">已废弃</span></h1>' +
       '<div class="page-head-actions">' +
       '<button class="btn btn-ghost btn-sm" type="button" data-action="open-settings">' +
       icon("sliders", 13) +
       "发送设置</button>" +
       "</div></div>"
+    );
+  }
+
+  function deprecatedBannerHtml() {
+    var enabled = S.builtinSendEnabled === true;
+    return (
+      '<div class="deprecated-banner" role="note">' +
+      icon("alert", 16) +
+      '<div class="deprecated-banner-main">' +
+      '<div class="deprecated-banner-title">内置表情包发送已废弃（默认关闭）</div>' +
+      '<div class="deprecated-banner-desc">推荐改用 AstrBot 插件市场的「表情包管理器」（astrbot_plugin_meme_manager）。图库仍可上传、整理与 AI 标注；' +
+      (enabled
+        ? "当前旧版发送总开关为<strong>开启</strong>状态，请避免同时启用表情包管理器的自动配图，以免重复发送。"
+        : "旧版发送总开关当前<strong>关闭</strong>，不会注入表情清单、不会调用 onlyyou_send_sticker，也不做内联 / 后置配图。") +
+      "</div></div>" +
+      '<button class="btn btn-ghost btn-sm deprecated-banner-action" type="button" data-action="open-settings">' +
+      icon("sliders", 13) +
+      "去设置</button>" +
+      "</div>"
     );
   }
 
@@ -247,6 +271,11 @@
       "</button>" +
       "</div></div>" +
       '<div class="row wrap mt-12" style="gap:6px">' +
+      '<span class="tag ' +
+      (S.builtinSendEnabled ? "tag-warn" : "tag-muted") +
+      '">内置发送总开关 ' +
+      (S.builtinSendEnabled ? "已开启" : "已关闭") +
+      "</span>" +
       '<span class="tag tag-primary">启用 ' +
       esc(num(stats.enabled, 0)) +
       " / " +
@@ -558,6 +587,7 @@
   function pageHtml() {
     return (
       pageHeadHtml() +
+      deprecatedBannerHtml() +
       controlCardHtml() +
       toolbarHtml() +
       '<div class="mt-16" data-role="sticker-grid-wrap">' +
@@ -1267,6 +1297,10 @@
         '<div class="field"><span class="field-label">发送目标 UMO</span>' +
         '<input class="input" type="text" data-role="test-umo" placeholder="platform:FriendMessage:123456" />' +
         '<div class="field-help">当前还没有观察到任何会话，可手动填写 AstrBot UMO。</div></div>';
+    }
+    if (!S.builtinSendEnabled) {
+      body +=
+        '<div class="field-help deprecated-inline-hint">内置表情包发送总开关已关闭，测试发送会被拒绝；请先到设置中开启旧版总开关。</div>';
     }
     body +=
       '<div class="sticker-edit-preview">' +
