@@ -1287,8 +1287,8 @@ class ContextBudgetManager:
         1. Exact match: any native Persona raw prompt was injected verbatim as
            ``\\n# Persona Instructions\\n\\n{prompt}\\n`` -> replace that whole segment.
         2. Regex fallback: replace from the ``# Persona Instructions`` heading up to
-           the next top-level heading, an HTML-comment plugin prompt block (for
-           example meme_manager), or end of the system prompt.
+           the next top-level heading, a known meme_manager HTML-comment prompt
+           block, or end of the system prompt.
         3. Not found: prepend the rendered card block to the system prompt.
         """
         if soul is None or not isinstance(getattr(soul, "card", None), dict):
@@ -1321,12 +1321,14 @@ class ContextBudgetManager:
                 return
 
         # ② Regex fallback: consume until the next top-level heading, an
-        # HTML-comment plugin block, or end.  Do NOT eat to end blindly: other
-        # plugins append their prompt (e.g. meme_manager wraps it in
-        # ``<!-- ... -->`` markers) after AstrBot's Persona block but before our
-        # hook (they use high priority), so swallowing it would break them.
+        # known meme_manager HTML-comment block, or end.  Do NOT eat to end
+        # blindly: meme_manager (priority 99999) appends its prompt wrapped in
+        # ``<!-- meme_manager_... -->`` after AstrBot's Persona block but before
+        # our hook, so swallowing it would break the coexistence.  Match the
+        # plugin-specific marker instead of every HTML comment: a native Persona
+        # may legitimately contain HTML comments of its own.
         new_prompt, replaced_count = re.subn(
-            r"\n# Persona Instructions\n\n.*?(?=\n# |\n<!--|\Z)",
+            r"\n# Persona Instructions\n\n.*?(?=\n# |\n<!-- meme_manager_|\Z)",
             lambda _match: card_block,
             system_prompt,
             count=1,

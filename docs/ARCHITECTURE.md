@@ -603,7 +603,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
   OnlyYou 旧版标记是 `[表情:x]`、meme_manager 默认标记是 `&&分类&&`，默认不会互相剥离。若开启 meme_manager
   的「移除无效备用标记」，可能误删 `[表情:x]`，此时请保持 OnlyYou 总开关关闭。
 - **System Prompt**：meme_manager 用 HTML 注释标记包裹并追加提示词；OnlyYou 的 Persona takeover regex
-  fallback 现在会在 `\n<!--` 前停止，不再吞掉该提示块。用精确匹配原生 Persona 的分支同样保留其后追加块。
+  fallback 现在会在 `<!-- meme_manager_` 标记前停止，不再吞掉该提示块。用精确匹配原生 Persona 的分支同样保留其后追加块。
 - **选包范围注意**：meme_manager 的「按人格选包」使用 AstrBot 原生 Persona；OnlyYou 角色卡通过 System Prompt
   接管，不等于 AstrBot Persona。按 OnlyYou 角色区分图包时，应使用 meme_manager 的会话绑定或默认规则。
 - **推荐共存方式**：保持 `sticker_send_enabled = false`（默认），只用 meme_manager 负责发送；OnlyYou 的
