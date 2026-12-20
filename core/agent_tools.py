@@ -7,7 +7,8 @@
    ``req.func_tool`` 中移除。这里先做回合级浅拷贝（优先
    ``get_full_tool_set()``，否则 ``copy.copy`` + 复制 ``tools`` 列表），**绝不修改
    全局共享的 ToolSet**。
-2. **五个工具的可用性判定与执行**：
+2. **五个工具的可用性判定与执行**（其中 ``onlyyou_send_sticker`` 属已废弃的内置
+   表情包发送，受 ``sticker_send_enabled`` 总开关控制，默认关闭）：
    ``onlyyou_send_sticker`` / ``onlyyou_recall_memory`` / ``onlyyou_save_memory`` /
    ``onlyyou_get_schedule`` / ``onlyyou_publish_qzone``。
 3. **单轮频控与滑窗留痕**：所有计数器存在 ``event`` extras（回合级），失败 / 冷却
@@ -445,6 +446,8 @@ class AgentToolKit:
         if manager is None or soul is None:
             return False
         try:
+            if not getattr(manager, "builtin_send_enabled", False):
+                return False
             if manager.trigger_mode != "tool_call":
                 return False
             if manager.tool_gate_reason(soul, umo, action_type=action_type):
@@ -619,6 +622,8 @@ class AgentToolKit:
         manager = getattr(self.plugin, "sticker_manager", None)
         if manager is None or soul is None:
             return "表情包工具当前不可用，请直接用文字回复。"
+        if not getattr(manager, "builtin_send_enabled", False):
+            return "表情包工具当前不可用，请直接用文字回复。"
         if manager.trigger_mode != "tool_call":
             return "当前表情包触发模式不是 Agent 工具调用，请直接用文字回复。"
         if not _bump_call_count(event, "onlyyou_send_sticker"):
@@ -723,6 +728,8 @@ class AgentToolKit:
         umo = str(pending.get("umo") or getattr(event, "unified_msg_origin", "") or "")
         manager = getattr(self.plugin, "sticker_manager", None)
         if soul is None or not isinstance(sticker, dict) or manager is None:
+            return False
+        if not getattr(manager, "builtin_send_enabled", False):
             return False
         path = manager.absolute_path(sticker)
         if not path:

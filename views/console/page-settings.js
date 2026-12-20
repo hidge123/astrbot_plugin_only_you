@@ -602,6 +602,14 @@
       esc(section.id) +
       '">恢复本组默认</button></div></div>' +
       '<div class="card-body">' +
+      (section.deprecated
+        ? '<div class="deprecated-banner" role="note">' +
+          icon("alert", 16) +
+          '<div class="deprecated-banner-main">' +
+          '<div class="deprecated-banner-title">该分组已废弃，默认关闭</div>' +
+          '<div class="deprecated-banner-desc">推荐改用 AstrBot 插件市场的「表情包管理器」；仅需回退旧版行为时再打开本组总开关。</div>' +
+          "</div></div>"
+        : "") +
       fieldsBlock(section, keyword) +
       "</div></div>"
     );

@@ -116,6 +116,38 @@ class TestTakeoverBranches(PersonaTakeoverTestBase):
         assert PERSONA_START in req.system_prompt
         assert "Base" in req.system_prompt
 
+    async def test_regex_fallback_stops_before_plugin_comment_block(self):
+        # meme_manager (priority 99999) appends its prompt before OnlyYou's hook
+        # and wraps it in HTML comments.  The fallback must not eat that block.
+        budget = self.build(native_prompts=["完全对不上的原生人设"])
+        system_prompt = (
+            "Base Instructions\n\n"
+            "# Persona Instructions\n\n"
+            "未知原生人设\n\n"
+            "<!-- meme_manager_prompt:start -->\n"
+            "[表情图片工具]\n"
+            "<!-- meme_manager_prompt:end -->\n"
+        )
+        req = FakeRequest(system_prompt=system_prompt)
+        await budget._takeover_persona(req, self.soul)
+        assert "未知原生人设" not in req.system_prompt
+        assert "<!-- meme_manager_prompt:start -->" in req.system_prompt
+        assert "[表情图片工具]" in req.system_prompt
+        assert PERSONA_START in req.system_prompt
+
+    async def test_exact_match_preserves_trailing_plugin_prompt(self):
+        budget = self.build(native_prompts=["原生人设A"])
+        system_prompt = (
+            "Base\n\n# Persona Instructions\n\n原生人设A\n\n"
+            "<!-- meme_manager_prompt:start -->\nkeep\n"
+            "<!-- meme_manager_prompt:end -->\n"
+        )
+        req = FakeRequest(system_prompt=system_prompt)
+        await budget._takeover_persona(req, self.soul)
+        assert "原生人设A" not in req.system_prompt
+        assert "keep" in req.system_prompt
+        assert PERSONA_START in req.system_prompt
+
     async def test_prepends_card_when_no_persona_section(self):
         budget = self.build(native_prompts=["原生人设A"])
         original = "You are a helpful assistant."

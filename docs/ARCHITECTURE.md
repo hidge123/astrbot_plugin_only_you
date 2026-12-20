@@ -531,7 +531,13 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 
 ---
 
-### 10.7 表情包（Sticker，按角色隔离，v3.3.0）
+### 10.7 表情包（Sticker，按角色隔离，v3.3.0；已废弃）
+
+> **已废弃（默认关闭）**：内置表情包发送推荐改用 AstrBot 插件市场的「表情包管理器」（`astrbot_plugin_meme_manager`）。
+> `stickers_config.sticker_send_enabled` 是旧版发送的总开关，默认 `false`。关闭时：`build_prompt_block` 返回空、
+> 不注入表情清单、不暴露 `onlyyou_send_sticker` 工具、不做内联 / 后置配图、`test_send` 被拒绝；
+> 图库上传 / 整理 / AI 标注仍可用。只有显式开启总开关，下方 10.7.2–10.7.4 的旧版发送链路才会生效。
+> 开关值随配置热更新，`stickers/list_and_manage` 的 payload 同时返回 `builtin_send_enabled` 与 `deprecated: true`。
 
 #### 10.7.1 存储与数据模型
 
@@ -545,9 +551,9 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 `core/sticker_manager.py` 负责校验 / 落盘 / CRUD / 统计 / Prompt 渲染 / 标记解析 / 匹配 / 门闸 / AI 识图，
 所有方法防御式降级（文件、模型、Embedding 任一失败都不抛给聊天管线或 Web API）。
 
-#### 10.7.2 发送链路（tool_call 默认，另有 inline_tag / post_match）
+#### 10.7.2 发送链路（已废弃；总开关开启后 tool_call 默认，另有 inline_tag / post_match）
 
-默认的 `tool_call` 模式由 `core/agent_tools.py` 驱动：`on_llm_request` 只在本轮工具可见时注入
+以下内容仅在 `sticker_send_enabled = true` 时生效。默认的 `tool_call` 模式由 `core/agent_tools.py` 驱动：`on_llm_request` 只在本轮工具可见时注入
 `[🎨 可用表情包（供 onlyyou_send_sticker 工具挑选）]`（最多 `sticker_inject_max_items` 行；
 图库超大且配置了 Embedding 角色时按当前消息动态召回），模型按需调用工具，不再输出内联标记。
 
@@ -585,13 +591,31 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 （Pillow 缺失时回退原图）。Pages 上传队列支持受控并发 2 的「AI 批量标记」，已入库图库支持
 「仅补全空白字段 / 覆盖重写」两种批量模式。
 
+#### 10.7.5 与 AstrBot「表情包管理器」的兼容（`astrbot_plugin_meme_manager`）
+
+- **对方发送链路**：分类标签（默认 `&&分类&&`，由 `on_llm_response` 解析、流式管线逐段过滤、`on_decorating_result` 贴图）、
+  `send_meme` / `search_memes` / `preview_memes` LLM 工具、辅助模型选图（`semantic` / `emotion_llm`）与内置
+  `send_message_to_user` 包装；均不依赖 OnlyYou 的表情包数据表。
+- **ToolSet**：OnlyYou 的 `prune_request_tools` 只移除 `onlyyou_*`；`clone_tool_set` 在 `req.func_tool`
+  （纯 `ToolSet`，没有 `get_full_tool_set` 方法）上走 `copy.copy` + 复制 `tools` 容器，保留 meme_manager
+  添加的工具（`send_meme` 等）。meme_manager 同样以副本方式添加工具，两边互不覆盖。
+- **装饰阶段**：meme_manager 的 `on_decorating_result(priority=99999)` 先于 OnlyYou 的默认优先级执行；
+  OnlyYou 旧版标记是 `[表情:x]`、meme_manager 默认标记是 `&&分类&&`，默认不会互相剥离。若开启 meme_manager
+  的「移除无效备用标记」，可能误删 `[表情:x]`，此时请保持 OnlyYou 总开关关闭。
+- **System Prompt**：meme_manager 用 HTML 注释标记包裹并追加提示词；OnlyYou 的 Persona takeover regex
+  fallback 现在会在 `<!-- meme_manager_` 标记前停止，不再吞掉该提示块。用精确匹配原生 Persona 的分支同样保留其后追加块。
+- **选包范围注意**：meme_manager 的「按人格选包」使用 AstrBot 原生 Persona；OnlyYou 角色卡通过 System Prompt
+  接管，不等于 AstrBot Persona。按 OnlyYou 角色区分图包时，应使用 meme_manager 的会话绑定或默认规则。
+- **推荐共存方式**：保持 `sticker_send_enabled = false`（默认），只用 meme_manager 负责发送；OnlyYou 的
+  「表情包（已废弃）」页仍保留图库管理、AI 标注与历史数据。
+
 ### 10.8 Agent 函数工具集（v3.3.0）
 
 `core/agent_tools.py` 把五项高价值交互升级为 AstrBot 原生 `@filter.llm_tool` 工具：
 
 | 工具 | 可用条件 | 关键约束 |
 | :--- | :--- | :--- |
-| `onlyyou_send_sticker` | 总开关 + 单项开关、`sticker_trigger_mode=tool_call`、角色图库非空、非繁忙、未冷却 | 单轮 1 次；概率门闸 / LRU 轮换；流式立即发图，非流式默认 `after_text` 暂存后由装饰阶段追加 |
+| `onlyyou_send_sticker`（已废弃） | 表情包发送总开关 `sticker_send_enabled`（默认关）+ 工具集总开关 + 单项开关、`sticker_trigger_mode=tool_call`、角色图库非空、非繁忙、未冷却 | 单轮 1 次；概率门闸 / LRU 轮换；流式立即发图，非流式默认 `after_text` 暂存后由装饰阶段追加 |
 | `onlyyou_recall_memory` | 总开关 + 单项开关 + 分级记忆开启 | 复用混合召回 + Embedding + Rerank，Top 5；单轮 2 次；仅当前 Soul 作用域 |
 | `onlyyou_save_memory` | 同上 | 统一写 Tier 2（`importance` 钳制 1~8），绝不直写 T3；单轮 2 条；绑定当前发言人 `global_uid` |
 | `onlyyou_get_schedule` | 总开关 + 单项开关 | 输出今日 24h 时间轴、当前块进度、已完成繁忙成果与「接下来」 |
@@ -600,7 +624,8 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 **按回合安全裁剪**：`@filter.llm_tool` 是插件级静态注册，`prepare_request_tools` 在
 `on_llm_request` 阶段对 `req.func_tool` 做回合级浅拷贝（优先 `get_full_tool_set()`，否则
 `copy.copy` + 复制 `tools` 容器），只移除本轮不可用的 `onlyyou_*` 工具，**绝不修改全局共享
-ToolSet**，也不触碰 MCP / 内置 / 子 Agent 工具。
+ToolSet**，也不触碰 MCP / 内置 / 子 Agent 工具；其他插件（如 meme_manager）在本回合向
+`req.func_tool` 添加的 `send_meme` / `search_memes` 等工具同样原样保留。
 
 **防污染**：`ContextBudgetManager` 只在 `req.contexts` **尾部**是本轮进行中的
 `role="tool"` 结果或带 `tool_calls` 的 assistant 消息时跳过上下文接管
@@ -656,7 +681,7 @@ ToolSet**，也不触碰 MCP / 内置 / 子 Agent 工具。
 | `relationship` | `relationship_config` | L1→L2 自动晋升阈值、好感冷却/日上限/单次增益/减速门槛、群备注与曾用名上限、AI 只读画像开关与提炼阈值（v3.4） |
 | `surfing` | `surfing_config` | B站 Cookie、抖音解析接口、聊天视频链接自动看片、直发视频 / 分享附带封面、允许群聊分享、记入记忆最低评分、分享评分 / 冷却、抓取条数、HTTP 超时、热评数、看片兜底分、冲浪历史保留上限 |
 | `qzone` | `qzone_config` | 发说说冷却 / 每日上限 / 触发概率、自动回复评论、自动点赞 / 评论好友、单帖往返上限、巡访冷却、每日评论好友上限、互动最低关系等级 |
-| `stickers` | `stickers_config` | 触发模式（Agent 工具 / 后置匹配 / 内联标签）、发送概率、单会话冷却、繁忙时段开关、防复读窗口、清单注入上限、单张体积上限 |
+| `stickers`（已废弃） | `stickers_config` | `sticker_send_enabled` 总开关（默认关）、触发模式（Agent 工具 / 后置匹配 / 内联标签）、发送概率、单会话冷却、繁忙时段开关、防复读窗口、清单注入上限、单张体积上限 |
 | `agent_tools` | `agent_tools_config` | Agent 工具集总开关与逐项开关（表情包 / 检索记忆 / 记下记忆 / 查日程 / 发说说）、表情包发出顺序、发说说最低关系等级 |
 
 **热更新契约**：`settings/save` 先在 Schema 层做类型归一化与范围钳制，写入 SQLite 后
