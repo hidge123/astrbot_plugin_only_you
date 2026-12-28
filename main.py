@@ -253,6 +253,12 @@ except ImportError:  # pragma: no cover - character_card is created in parallel
 # ==========================================================================
 _CONFIG_MISSING = object()
 
+#: Busy-block settlement runs inside the heartbeat.  Keep its one-line
+#: completion call on a short leash so an unreachable main model's provider
+#: retry chain cannot hold the heartbeat for minutes; on timeout the existing
+#: neutral template fallback is used.
+BUSY_SETTLEMENT_LLM_TIMEOUT_SECONDS = 30.0
+
 
 def _plugin_runtime_setting(plugin: Any, key: str, default: Any = None) -> Any:
     manager = getattr(plugin, "config_manager", None)
@@ -3057,7 +3063,10 @@ class OnlyYouPlugin(Star):
             )
             try:
                 data = await self.model_hub.call_llm_json(
-                    prompt=prompt, role="main", default=None
+                    prompt=prompt,
+                    role="main",
+                    default=None,
+                    timeout=BUSY_SETTLEMENT_LLM_TIMEOUT_SECONDS,
                 )
             except Exception as exc:  # noqa: BLE001 - fall back to templates
                 logger.warning(f"[OnlyYou] busy completion LLM failed: {exc}")

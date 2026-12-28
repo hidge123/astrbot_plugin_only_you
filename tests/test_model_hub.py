@@ -8,8 +8,10 @@ default, ``get_main_provider_id`` three branches (unconfigured / reuse / self-bu
 ``get_current_chat_provider_id``" rule.
 """
 
+import asyncio
 import os
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -18,6 +20,7 @@ from _helpers import (  # noqa: E402
     DatabaseAsyncTestCase,
     FakeChatProvider,
     FakeContext,
+    FakeLLMResponse,
     FakeProviderManager,
     FakeTTSProvider,
     StrictContext,
@@ -377,6 +380,33 @@ class TestLlmCalls(ModelHubTestBase):
     async def test_call_llm_text_unconfigured_returns_empty(self):
         hub, _ctx, _factory = await self.make_hub()
         assert await hub.call_llm_text("hi") == ""
+
+    async def test_call_llm_text_times_out_to_empty(self):
+        hub, _ctx, _factory = await self.make_hub(model_config=BASE_CONFIG)
+        provider = await hub.get_provider("main")
+
+        async def slow_text_chat(**_kwargs):
+            await asyncio.sleep(5)
+            return FakeLLMResponse("too late")
+
+        provider.text_chat = slow_text_chat
+        started = time.monotonic()
+        assert await hub.call_llm_text("hi", role="main", timeout=0.05) == ""
+        assert time.monotonic() - started < 1.0
+
+    async def test_call_llm_json_returns_default_on_timeout(self):
+        hub, _ctx, _factory = await self.make_hub(model_config=BASE_CONFIG)
+        provider = await hub.get_provider("main")
+
+        async def slow_text_chat(**_kwargs):
+            await asyncio.sleep(5)
+            return FakeLLMResponse('{"a": 1}')
+
+        provider.text_chat = slow_text_chat
+        result = await hub.call_llm_json(
+            "hi", role="main", default={"fallback": True}, timeout=0.05
+        )
+        assert result == {"fallback": True}
 
     async def test_call_llm_json_parses_fenced_json(self):
         hub, _ctx, _factory = await self.make_hub(model_config=BASE_CONFIG)

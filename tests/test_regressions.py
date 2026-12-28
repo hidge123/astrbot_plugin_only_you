@@ -157,9 +157,17 @@ class SequencedStubModelHub(StubModelHub):
         system_prompt="",
         image_urls=None,
         default=None,
+        timeout=None,
+        **kwargs,
     ):
         self.calls.append(
-            {"prompt": prompt, "role": role, "umo": umo, "default": default}
+            {
+                "prompt": prompt,
+                "role": role,
+                "umo": umo,
+                "default": default,
+                "timeout": timeout,
+            }
         )
         if self.json_results:
             return self.json_results.pop(0)
@@ -172,8 +180,12 @@ class SequencedStubModelHub(StubModelHub):
         umo=None,
         system_prompt="",
         image_urls=None,
+        timeout=None,
+        **kwargs,
     ):
-        self.calls.append({"prompt": prompt, "role": role, "umo": umo})
+        self.calls.append(
+            {"prompt": prompt, "role": role, "umo": umo, "timeout": timeout}
+        )
         if self.text_results:
             return self.text_results.pop(0)
         return self.text_result
@@ -1375,6 +1387,18 @@ class TestBusyTaskSettlement(DynamicTimelineTestBase):
         assert block.busy_settled is True
         assert block.completion_result == text
         assert len(await self._tier1_rows()) == 1
+
+    async def test_settle_busy_block_uses_bounded_llm_wait(self):
+        from OnlyYou.main import BUSY_SETTLEMENT_LLM_TIMEOUT_SECONDS
+
+        run = make_run(self.soul.soul_id)
+        block = next(s for s in run.slots if s.action_type == ActionType.BUSY_TASK)
+        fake = self.fake_plugin({"completion_memory": "顺利完成，收工"})
+        text = await fake.settle_busy_block(self.soul, run, block, progress_pct=100)
+        assert text == "顺利完成，收工"
+        timeout = fake.model_hub.calls[-1].get("timeout")
+        assert timeout == BUSY_SETTLEMENT_LLM_TIMEOUT_SECONDS
+        assert 0 < timeout <= 60
 
     async def test_settle_finished_busy_blocks_only_finished_ones(self):
         run = make_run(self.soul.soul_id)

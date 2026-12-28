@@ -948,13 +948,28 @@ class StubModelHub:
         self.calls = []
 
     async def call_llm_json(self, prompt="", role="main", umo=None, system_prompt="",
-                            image_urls=None, default=None):
-        self.calls.append({"prompt": prompt, "role": role, "umo": umo, "default": default})
+                            image_urls=None, default=None, timeout=None, **kwargs):
+        self.calls.append(
+            {
+                "prompt": prompt,
+                "role": role,
+                "umo": umo,
+                "default": default,
+                "timeout": timeout,
+            }
+        )
         return self.json_result if self.json_result is not None else default
 
     async def call_llm_text(self, prompt="", role="main", umo=None, system_prompt="",
-                            image_urls=None):
-        self.calls.append({"prompt": prompt, "role": role, "umo": umo})
+                            image_urls=None, timeout=None, **kwargs):
+        self.calls.append(
+            {
+                "prompt": prompt,
+                "role": role,
+                "umo": umo,
+                "timeout": timeout,
+            }
+        )
         return self.text_result
 
 
