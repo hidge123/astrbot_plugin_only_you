@@ -30,6 +30,7 @@ attached / for old tests. All AstrBot provider internals are reached through
 ``core/provider_factory.py``.
 """
 
+import asyncio
 import base64
 import copy
 import inspect
@@ -136,6 +137,13 @@ INHERIT_FROM_OPTIONS: Dict[str, tuple] = {
 #: Maximum inheritance hops (``vision -> dialogue -> main`` = 2 hops).
 MAX_INHERIT_HOPS = 2
 
+#: Total deadline for one plugin-owned background model call.  AstrBot's
+#: provider retries a dead endpoint several times with a per-attempt timeout, so
+#: without a caller-side deadline a black-holed model can hold a heartbeat /
+#: background task for many minutes.  ``None`` / non-positive values fall back
+#: to this default.
+DEFAULT_LLM_CALL_TIMEOUT_SECONDS = 120.0
+
 
 def _clean(value: Any) -> str:
     if value is None:
@@ -155,6 +163,19 @@ def _to_bool(value: Any, default: bool = False) -> bool:
         return str(value).strip().lower() in ("1", "true", "yes", "on", "y")
     except Exception:
         return default
+
+
+def _llm_timeout_seconds(timeout: Optional[float]) -> float:
+    """Normalize a per-call deadline; invalid / non-positive -> default."""
+    if timeout is None:
+        return DEFAULT_LLM_CALL_TIMEOUT_SECONDS
+    try:
+        value = float(timeout)
+    except (TypeError, ValueError):
+        return DEFAULT_LLM_CALL_TIMEOUT_SECONDS
+    if not (0.0 < value < float("inf")):
+        return DEFAULT_LLM_CALL_TIMEOUT_SECONDS
+    return value
 
 
 def _pair_of(value: Any) -> tuple:
@@ -1493,8 +1514,14 @@ class ModelHub:
         system_prompt: str = "",
         image_urls: Optional[List[str]] = None,
         soul_id: Optional[str] = None,
+        timeout: Optional[float] = None,
     ) -> str:
-        """Call ``inst.text_chat()`` directly and return the completion text."""
+        """Call ``inst.text_chat()`` directly and return the completion text.
+
+        ``timeout`` caps the whole provider call (including AstrBot's internal
+        connection retries).  On timeout this returns ``""`` so callers use
+        their existing fallbacks instead of holding a background task open.
+        """
         name = self._normalize_role(role)
         if name == "" or name == "tts":
             logger.warning(f"[OnlyYou] call_llm_text: invalid role {role}")
@@ -1503,12 +1530,22 @@ class ModelHub:
         if provider is None:
             logger.warning(f"[OnlyYou] No provider available for role={name}")
             return ""
+        wait_seconds = _llm_timeout_seconds(timeout)
         try:
-            response = await provider.text_chat(
-                prompt=prompt,
-                system_prompt=system_prompt or None,
-                image_urls=image_urls or None,
+            response = await asyncio.wait_for(
+                provider.text_chat(
+                    prompt=prompt,
+                    system_prompt=system_prompt or None,
+                    image_urls=image_urls or None,
+                ),
+                timeout=wait_seconds,
             )
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"[OnlyYou] text_chat via role={name} timed out after "
+                f"{wait_seconds:g}s"
+            )
+            return ""
         except Exception as exc:
             logger.warning(f"[OnlyYou] text_chat via role={name} failed: {exc}")
             return ""
@@ -1529,6 +1566,7 @@ class ModelHub:
         image_urls: Optional[List[str]] = None,
         default: Any = None,
         soul_id: Optional[str] = None,
+        timeout: Optional[float] = None,
     ) -> Any:
         """Call the LLM and parse the first JSON object/array from the answer."""
         raw = await self.call_llm_text(
@@ -1538,6 +1576,7 @@ class ModelHub:
             system_prompt=system_prompt,
             image_urls=image_urls,
             soul_id=soul_id,
+            timeout=timeout,
         )
         if not raw:
             return default

@@ -421,6 +421,7 @@ SQLite `souls` 表（`soul_id / persona_hash / profile_json / updated_at / revis
 - `provider_factory.py` 是唯一触碰 AstrBot Provider 内部结构的模块：模型清单只读取 AstrBot `providers_config` 中已配置的模型（`models/list` 不探测远端 API）；优先复用已启用且同源同模型的实例，否则按 `(source_id, model)` 自建并初始化，自建实例完整复制该模型条目的平台参数（`custom_extra_body` / `modalities` / `max_context_tokens` / `reasoning` 等），保证调用参数与 AstrBot 平台配置一致。
 - 自建实例不进入平台 `provider_insts`；**对话模型**按需注册为 `onlyyou::main::<soul_id>`（历史 id 前缀保持不变），换模型 / 删除角色 / 卸载时移除并 `terminate()`。主模型 / 决策模型不会注册为聊天 Provider。
 - 门禁与读空气放行后执行 `event.set_extra("selected_provider", dialogue_provider_id)`，AstrBot `_select_provider()` 从 `provider_manager.inst_map` 解析该实例，分段 / 流式 / 工具调用能力不变。
+- 插件自有后台模型调用（`call_llm_text` / `call_llm_json`）有总截止时间（默认 120 秒），超时返回空串 / 默认值并走既有降级；繁忙成果结算使用 30 秒上限，避免不可达主模型经 AstrBot 内部重试拖住心跳。
 
 ### 9.3 TTS 时序
 
